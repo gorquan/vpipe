@@ -10452,7 +10452,6 @@ MetalQwenModel::prefill(ContextId cid, const std::vector<std::int32_t>& ids)
     if (prime) { run.resid = &resid; }
     const int piece = hc_piece_(n);
     const HcTaps taps = hc_taps_begin_(cid, n, piece);
-    if (taps.trows > 0 && taps.buf.empty()) { return {}; }
     // Each piece's n-gram rows read under the one before it
     // (VPIPE_QWEN_PLE_AHEAD=0: each at its own forward, an A/B).
     HcPleAhead ple_ahead;
@@ -10504,7 +10503,7 @@ MetalQwenModel::prefill(ContextId cid, const std::vector<std::int32_t>& ids)
     tl = _dflash->config().target_layer_ids;
     taps = _mc->make_shared_buffer(tl.size() * (std::size_t)trows *
                                    _cfg.hidden * 2);
-    if (taps.empty()) { return {}; }
+    if (taps.empty()) { dflash_untapped_(cid); }
   }
   const bool tapping = !taps.empty();
   // A long prompt goes in pieces -- unless the MTP seed or the DFlash taps
