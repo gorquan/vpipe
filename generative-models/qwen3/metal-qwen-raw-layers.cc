@@ -1693,16 +1693,16 @@ MetalQwenModel::RawStream::release_if_saturated()
 }
 
 bool
-MetalQwenModel::RawStream::enter(int L, CommandStream& st,
-                                 ComputeEncoder& enc)
+MetalQwenModel::RawStream::enter(int L, ComputeEncoder& enc)
 {
   // Whatever is encoded so far reads only resident layers: hand it to the
   // GPU now, so it runs while this layer's read lands.
-  enc.end();
-  (void)st.commit();
+  if (!CommandStream::commit_and_reopen(enc)) {
+    failed = true;
+    return false;
+  }
   const RawLayer* b = _slots.acquire(L);
   _used_slots = true;
-  enc = st.begin_compute();
   if (b == nullptr) {
     failed = true;
     if (const SessionContextIntf* s = mc->session()) {
@@ -1716,18 +1716,34 @@ MetalQwenModel::RawStream::enter(int L, CommandStream& st,
   return true;
 }
 
+void
+MetalQwenModel::RawStream::discard_pending()
+{
+  if (_pending < 0) { return; }
+  Layer& y = m->_layers[(std::size_t)_pending];
+  y = Layer{};
+  y.is_full = m->_cfg.layer_is_full(_pending);
+  _pending = -1;
+}
+
 bool
 MetalQwenModel::RawStream::finish(CommandStream& st, ComputeEncoder& enc)
 {
   if (_pending < 0) { return true; }
   const int L = _pending;
-  _pending = -1;
+  const bool encoded = enc.valid();
   enc.end();
   auto fence = st.commit();
   // Under this layer's GPU work: that window is the whole point.
-  _slots.prefetch(next_streamed_(L));
+  try {
+    _slots.prefetch(next_streamed_(L));
+  } catch (...) {
+    fence.wait();
+    discard_pending();
+    throw;
+  }
   std::string why;
-  const bool ok = fence.wait_ok(&why);
+  const bool ok = fence.valid() && fence.wait_ok(&why) && encoded;
   bool kept = false;
   // AFTER the wait, so nothing encoded still reads the slot; promotion
   // clones out of it, so the slot stays usable for the read in flight.
@@ -1746,19 +1762,18 @@ MetalQwenModel::RawStream::finish(CommandStream& st, ComputeEncoder& enc)
       kept = true;
     }
   }
-  if (!kept) {
-    Layer& y = m->_layers[(std::size_t)L];
-    y = Layer{};
-    y.is_full = m->_cfg.layer_is_full(L);
-  }
-  enc = st.begin_compute();
+  if (kept) { _pending = -1; }
+  else { discard_pending(); }
   if (!ok) {
     failed = true;
     if (const SessionContextIntf* s = mc->session()) {
       s->error(fmt("[qwen] streamed layer {} failed on the GPU: {}", L, why));
     }
+    return false;
   }
-  return ok;
+  enc = st.begin_compute();
+  failed = !enc.valid();
+  return !failed;
 }
 
 std::size_t

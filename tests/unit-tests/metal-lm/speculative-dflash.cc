@@ -27,10 +27,13 @@
 
 #include "common/flex-bag.h"
 #include "common/flex-data.h"
+#include "generative-models/qwen3/metal-qwen-submit.h"
 #include "generative-models/shared/dflash-drafter.h"
 #include "generative-models/speculative-decode.h"
 
+#include <atomic>
 #include <filesystem>
+#include <new>
 
 namespace {
 
@@ -297,6 +300,122 @@ load_fixture_(Session& sess, int bits, int gen, bool bf16_dflt = true)
 }
 
 }  // namespace
+
+TEST(metal_lm_smoke, qwen_drains_abandoned_submissions) {
+  Session sess;
+  auto* mc = sess.metal_compute();
+  if (!mc || !mc->valid()) { return; }
+  metal_compute::CommandStream stream;
+  {
+    // A missing fence is a no-op for the stream API but an error when
+    // we needed a forward to run.
+    genai::QwenSubmission missing(stream);
+    EXPECT_FALSE(missing.finish());
+  }
+  for (bool unwind : {false, true}) {
+    stream = mc->make_command_stream();
+    auto completed = std::make_shared<std::atomic<int>>(0);
+    try {
+      genai::QwenSubmission work(stream);
+      stream.on_completion([completed] { ++*completed; });
+      ASSERT_TRUE(metal_compute::CommandStream::commit_and_reopen(work.enc));
+      stream.on_completion([completed] { ++*completed; });
+      if (unwind) { throw std::bad_alloc(); }
+      // Normal scope exit without finish() models an early return.
+    } catch (const std::bad_alloc&) {
+      EXPECT_TRUE(unwind);
+    }
+    EXPECT_TRUE(completed->load() == 2);
+    EXPECT_FALSE(stream.valid());
+  }
+}
+
+// An unresolved function is safe to inject: ComputeEncoder skips its dispatch
+// and records the failure on the stream. The GPU can complete normally.
+TEST(metal_lm_smoke, dflash_rejects_failed_metal_work_and_retries) {
+  if (!std::getenv("VPIPE_DFLASH_TEST_TARGET") ||
+      !std::getenv("VPIPE_DFLASH_TEST_DRAFT")) { return; }
+  Session sess;
+  auto fx = load_fixture_(sess, 8, 64);
+  ASSERT_TRUE(fx.model != nullptr);
+  auto& m = *fx.model;
+  if (m.config().hc()) { return; }
+  auto* cm = m.context_manager();
+  std::vector<std::int32_t> ids(64);
+  for (int i = 0; i < 64; ++i) { ids[i] = (17 * i + 3) % m.config().vocab; }
+  auto branch = [&] { return cm->branch(m.root_context()); };
+  auto ref = branch();
+  const auto logits = m.prefill(ref, ids);
+  ASSERT_TRUE(!logits.empty());
+  const int first = (int)(std::max_element(logits.begin(), logits.end()) -
+                          logits.begin());
+  std::vector<std::int32_t> expected, out;
+  ASSERT_TRUE(m.dflash_decode(ref, first, 8, expected, {}, 4));
+  ASSERT_TRUE(expected.size() == 8);
+  cm->release(ref);
+
+  int faults = 0;
+  auto inject = [&](metal_compute::ComputeEncoder& enc, int v, const auto&,
+                    std::size_t, int, int) {
+    if (v != 0) { return; }
+    ++faults;
+    enc.set_function(metal_compute::ComputeFunction{});
+    enc.dispatch({1, 1, 1}, {1, 1, 1});
+  };
+  auto bad = branch();
+  m.set_visit_hook(inject);
+  EXPECT_TRUE(m.prefill(bad, ids).empty());
+  m.set_visit_hook({});
+  cm->release(bad);  // a failed forward may already have written KV
+  EXPECT_TRUE(faults == 1);
+
+  bad = branch();
+  ASSERT_TRUE(m.prefill(bad, ids) == logits);
+  m.set_visit_hook(inject);
+  EXPECT_FALSE(m.dflash_decode(bad, first, 8, out, {}, 4));
+  m.set_visit_hook({});
+  EXPECT_TRUE(out.empty());
+  EXPECT_TRUE(cm->seq_len_of(bad) == (int)ids.size());
+  cm->release(bad);
+  EXPECT_TRUE(faults == 2);
+
+  // Also fail the second verify, after the client saw a verified prefix.
+  bad = branch();
+  ASSERT_TRUE(m.prefill(bad, ids) == logits);
+  std::vector<std::int32_t> delivered;
+  genai::MtpDecodeCtl ctl;
+  ctl.on_round = [&](auto tokens) {
+    delivered.insert(delivered.end(), tokens.begin(), tokens.end());
+    m.set_visit_hook(inject);
+    return true;
+  };
+  EXPECT_FALSE(m.dflash_decode(bad, first, 8, out, ctl, 4));
+  m.set_visit_hook({});
+  ASSERT_TRUE(!out.empty() && out.size() < expected.size());
+  EXPECT_TRUE(out == delivered);
+  EXPECT_TRUE(std::equal(out.begin(), out.end(), expected.begin()));
+  EXPECT_TRUE(cm->seq_len_of(bad) == (int)(ids.size() + out.size()));
+  cm->release(bad);
+  EXPECT_TRUE(faults == 3);
+
+  // A normal callback stop after the same prefix is still a success.
+  auto stopped = branch();
+  ASSERT_TRUE(m.prefill(stopped, ids) == logits);
+  ctl.on_round = [](auto) { return false; };
+  ASSERT_TRUE(m.dflash_decode(stopped, first, 8, out, ctl, 4));
+  EXPECT_TRUE(out == delivered);
+  cm->release(stopped);
+
+  // Fresh context, same model and drafter. A stale failure latch would
+  // reject this otherwise good round on the reused speculative queue.
+  auto retry = branch();
+  ASSERT_TRUE(m.prefill(retry, ids) == logits);
+  ASSERT_TRUE(m.dflash_decode(retry, first, 8, out, {}, 4));
+  EXPECT_TRUE(out == expected);
+  cm->release(retry);
+  std::printf("[dflash] %d injected errors, retried %zu tokens\n",
+              faults, out.size());
+}
 
 // The drafter against z-lab/dflash's model.py on the golden's synthetic
 // context: final hidden, the head's top-16 candidates, and the drafts

@@ -9,6 +9,7 @@
 
 #include "generative-models/lm-run-memory.h"
 #include "generative-models/qwen3/metal-qwen-raw-layers.h"
+#include "generative-models/qwen3/metal-qwen-submit.h"
 
 #include "generative-models/llama3/metal-llama-weights.h"
 #include "generative-models/weight-set.h"
@@ -51,6 +52,7 @@
 #include <cstring>
 #include <fstream>
 #include <memory>
+#include <new>
 #include <atomic>
 #include <thread>
 
@@ -74,7 +76,9 @@ public:
                     std::size_t ids_off, const SharedBuffer& out,
                     int n) override
   {
-    _m->encode_embed_ids_(enc, ids, ids_off, out, n);
+    if (!_m->encode_embed_ids_(enc, ids, ids_off, out, n)) {
+      enc.fail("cannot encode the DFlash embeddings");
+    }
   }
 
   void encode_head(ComputeEncoder& enc, const SharedBuffer& x,
@@ -3444,6 +3448,7 @@ MetalQwenModel::load(std::shared_ptr<WeightSet> ws_in,
   }
   m->_pgtab = mc->make_shared_buffer(
       (std::size_t)m->_ctx->max_pages() * 3 * sizeof(std::int32_t));
+  if (m->_pgtab.empty()) { return nullptr; }
   lp("table + head + context");
   // Qwen3.8-Flash-Next's Lightning MTP head (mtp.* in the checkpoint):
   // loaded where it is carried, before the expert cache, which takes its
@@ -4398,8 +4403,11 @@ MetalQwenModel::ensure_decode_scratch_()
   const Config& c = _cfg;
   const int H = c.hidden, qd = c.qd(), kd = c.kd();
   const int Cd = c.gdn_conv_dim, vald = c.value_dim(), Hv = c.gdn_v_heads;
-  auto b = [&](std::size_t elems) {
-    return _mc->make_shared_buffer(elems * 2);
+  bool missing = false;
+  auto b = [&](std::size_t elems, std::size_t width = 2) {
+    auto buf = _mc->make_shared_buffer(elems * width);
+    if (elems && buf.empty()) { missing = true; }
+    return buf;
   };
   _d_x = b((std::size_t)H);
   _d_hn = b((std::size_t)H);
@@ -4415,8 +4423,8 @@ MetalQwenModel::ensure_decode_scratch_()
   _d_abuf = b((std::size_t)Hv);
   _d_bbuf = b((std::size_t)Hv);
   _d_convout = b((std::size_t)Cd);
-  _d_gbuf = _mc->make_shared_buffer((std::size_t)Hv * 4);
-  _d_betabuf = _mc->make_shared_buffer((std::size_t)Hv * 4);
+  _d_gbuf = b(Hv, 4);
+  _d_betabuf = b(Hv, 4);
   _d_ygdn = b((std::size_t)vald);
   _d_normout = b((std::size_t)vald);
   _d_sg = b((std::size_t)c.ffn_inner);
@@ -4437,7 +4445,7 @@ MetalQwenModel::ensure_decode_scratch_()
     // _d_moe_ssg sized to moe_shared_inner). Router/experts run on-GPU.
     const int E = c.n_experts, K = c.top_k, I = c.moe_inner;
     auto i32 = [&](std::size_t e) {
-      return _mc->make_shared_buffer(e * sizeof(std::int32_t));
+      return b(e, sizeof(std::int32_t));
     };
     _d_moe_logits = b((std::size_t)E);
     _d_moe_ids  = i32((std::size_t)K);
@@ -4462,11 +4470,13 @@ MetalQwenModel::ensure_decode_scratch_()
   if (_gqa_attn) {
     const std::size_t sp = 256;
     const std::size_t Hq = (std::size_t)c.n_heads, Dd = (std::size_t)c.head_dim;
-    _d_gqa_oacc = _mc->make_shared_buffer(Hq * sp * Dd * sizeof(float));
-    _d_gqa_m = _mc->make_shared_buffer(Hq * sp * sizeof(float));
-    _d_gqa_l = _mc->make_shared_buffer(Hq * sp * sizeof(float));
+    _d_gqa_oacc = b(Hq * sp * Dd, sizeof(float));
+    _d_gqa_m = b(Hq * sp, sizeof(float));
+    _d_gqa_l = b(Hq * sp, sizeof(float));
+    if (missing) { return false; }
     prepare_attn_sets_();
   }
+  if (missing) { return false; }
   // Per-machine batched-GEMV ladder probe (one-shot; also triggered by
   // ensure_bscratch_ for callers that batch without a serial decode).
   autotune_qmv_ladder_();
@@ -4531,9 +4541,10 @@ MetalQwenModel::decode_step_fast(ContextId cid, std::int32_t token_id,
 
   *static_cast<std::int32_t*>(_d_tok_in.contents()) = token_id;
 
-  metal_compute::CommandStream& stream = spec_stream_();
+  QwenSubmission work(spec_stream_());
   {
-    ComputeEncoder enc = stream.begin_compute();
+    auto& enc = work.enc;
+    if (!enc.valid()) { return -1; }
     // In-stream embed gather (token id -> _d_x), folded into the decode
     // command buffer. Same table as the muxer -> identical embedding.
     encode_embed_ids_(enc, _d_tok_in, 0, _d_x, 1);
@@ -4546,7 +4557,7 @@ MetalQwenModel::decode_step_fast(ContextId cid, std::int32_t token_id,
     // break), matching the synchronous host argmax exactly.
     encode_argmax_(enc, _d_logits, 0, _d_argmax_id, 0, c.vocab);
   }
-  stream.commit().wait();
+  if (!work.finish()) { return -1; }
   if (_row_hash_on) {
     note_row_hash_(cid, pos, _d_logits.contents(), (std::size_t)c.vocab * 2);
   }
@@ -6527,6 +6538,21 @@ MetalQwenModel::i8_fast_affine_(ComputeEncoder& enc, const SharedBuffer& w,
                         M, N, K);
 }
 
+bool
+MetalQwenModel::ensure_dequant_(ComputeEncoder& enc, std::size_t elems)
+{
+  if (!enc.valid()) { return false; }
+  if (_w_deq.byte_size() / 2 >= elems) { return true; }
+  if (elems <= std::numeric_limits<std::size_t>::max() / 2) {
+    _w_deq = _mc->make_shared_buffer(elems * 2);
+    if (!_w_deq.empty()) { return true; }
+  }
+  // An empty set_buffer leaves the last binding in place. Stop this
+  // encoder, including callers nested inside a projection or shared MLP.
+  enc.fail("cannot allocate the Qwen dequantization buffer");
+  return false;
+}
+
 void
 MetalQwenModel::kqmm_(ComputeEncoder& enc, KQ type, const SharedBuffer& w,
                       const SharedBuffer& x, const SharedBuffer& y,
@@ -6536,10 +6562,7 @@ MetalQwenModel::kqmm_(ComputeEncoder& enc, KQ type, const SharedBuffer& w,
   // Prefill (M rows): dequant the k-quant weight into the reusable f16
   // scratch (sized to the largest N*K seen), then a dense f16 GEMM. The
   // M-independent dequant amortizes across the M prompt rows.
-  const std::size_t need = (std::size_t)N * K * 2;
-  if (_w_deq.empty() || _w_deq.byte_size() < need) {
-    _w_deq = _mc->make_shared_buffer(need);
-  }
+  if (!ensure_dequant_(enc, (std::size_t)N * K)) { return; }
   enc.set_function(type == KQ::kNVFP4 ? _fn_dequant_nvfp4
                   : type == KQ::kQ6K ? _fn_dequant_q6k
                   : (type == KQ::kQ5K ? _fn_dequant_q5k : _fn_dequant_q4k));
@@ -6610,10 +6633,7 @@ MetalQwenModel::aqmm_(ComputeEncoder& enc, const SharedBuffer& w,
   // Single affine projection prefill: dequant the whole weight into the
   // reusable f16 scratch, then a dense f16 GEMM (matrix-core on M5). The
   // affine twin of kqmm_; the M-independent dequant amortizes over M rows.
-  const std::size_t need = (std::size_t)N * K * 2;
-  if (_w_deq.empty() || _w_deq.byte_size() < need) {
-    _w_deq = _mc->make_shared_buffer(need);
-  }
+  if (!ensure_dequant_(enc, (std::size_t)N * K)) { return; }
   adequant_(enc, w, s, b, bits, 0, N, K);
   dense_gemm_(enc, _w_deq, x, y, K, N, M);
 }
@@ -6641,10 +6661,7 @@ MetalQwenModel::aqmm_g32_(ComputeEncoder& enc, const SharedBuffer& w,
                           const SharedBuffer& x, const SharedBuffer& y,
                           int K, int N, int M)
 {
-  const std::size_t need = (std::size_t)N * K * 2;
-  if (_w_deq.empty() || _w_deq.byte_size() < need) {
-    _w_deq = _mc->make_shared_buffer(need);
-  }
+  if (!ensure_dequant_(enc, (std::size_t)N * K)) { return; }
   adequant_g32_(enc, w, s, b, 0, N, K);
   dense_gemm_(enc, _w_deq, x, y, K, N, M);
 }
@@ -7299,7 +7316,7 @@ MetalQwenModel::encode_decode_step_body_(
       // it streams. A failed read leaves the stack unrunnable: stop, and
       // let the caller see RawStream::failed.
       if (!_rs->finish(*stream, enc)) { return; }
-      if (_rs->streamed(L) && !_rs->enter(L, *stream, enc)) { return; }
+      if (_rs->streamed(L) && !_rs->enter(L, enc)) { return; }
     }
     Layer& ly = _layers[L];
     if (_visit_hook) { _visit_hook(enc, V, _d_x, 0, 1, pos); }
@@ -10026,9 +10043,10 @@ MetalQwenModel::decode_batched_step(
             : rope_pos[(std::size_t)i];
     tok[i] = in_tokens[(std::size_t)i];
   }
-  metal_compute::CommandStream& stream = spec_stream_();
+  QwenSubmission work(spec_stream_());
   {
-    ComputeEncoder enc = stream.begin_compute();
+    auto& enc = work.enc;
+    if (!enc.valid()) { return false; }
     // In-stream embed gather: N tokens -> bs.x[N, H].
     enc.set_function(_fn_embed);
     enc.set_buffer(0, bs.tok_in); enc.set_buffer(1, _embed_w);
@@ -10040,7 +10058,7 @@ MetalQwenModel::decode_batched_step(
                          rope_pos_v,
                          shared_prefix_pages_(pgt, n_pages_v, N, pt_stride));
   }
-  stream.commit().wait();
+  if (!work.finish()) { return false; }
   // [N, vocab] f16 -> host f32 (the caller samples each row).
   out_logits.resize((std::size_t)N * c.vocab);
   read_elt_(bs.logits.contents(), out_logits.data(),
@@ -10083,16 +10101,17 @@ MetalQwenModel::decode_batched_embedding_hidden(
   std::memcpy(bs.x.contents(), emb.contents(), (std::size_t)N * H * 2);
   // One step a call, every call on the model's kept stream: a fresh queue's
   // first commit costs ~1-2 ms a step (VPIPE_SPEC_STREAM=0 the A/B).
-  metal_compute::CommandStream& stream = spec_stream_();
+  QwenSubmission work(spec_stream_());
   {
-    ComputeEncoder enc = stream.begin_compute();
+    auto& enc = work.enc;
+    if (!enc.valid()) { return nullptr; }
     encode_batched_step_(enc, bs, cids, slots, page_offs, n_pages_v,
                          rope_pos_v,
                          shared_prefix_pages_(pgt, n_pages_v, N, pt_stride),
                          /*head=*/false);
     if (post_hidden != nullptr) { (*post_hidden)(enc, bs.hn); }
   }
-  if (!stream.commit().wait_ok()) { return nullptr; }
+  if (!work.finish()) { return nullptr; }
   return &bs.hn;
 }
 
@@ -10366,17 +10385,18 @@ MetalQwenModel::forward(ContextId cid, std::int32_t token_id, int rope_pos)
   static const bool kProf =
       std::getenv("VPIPE_QWEN_DECODE_PROFILE") != nullptr;
   const auto t_enc0 = std::chrono::steady_clock::now();
-  metal_compute::CommandStream& stream = spec_stream_();
+  QwenSubmission work(spec_stream_());
   long n_disp = 0;
   {
-    ComputeEncoder enc = stream.begin_compute();
+    auto& enc = work.enc;
+    if (!enc.valid()) { return {}; }
     if (fold_embed) { encode_embed_ids_(enc, _d_tok_in, 0, _d_x, 1); }
     encode_decode_step_(enc, cid, pos, rpos, page_off, n_pages, slot,
                         _pgtab, 0);
     n_disp = enc.dispatch_count();
   }
   const auto t_enc1 = std::chrono::steady_clock::now();
-  stream.commit().wait();
+  if (!work.finish()) { return {}; }
   if (kProf) {
     const auto t_done = std::chrono::steady_clock::now();
     static double enc_ms = 0.0, gpu_ms = 0.0;
@@ -10422,6 +10442,7 @@ MetalQwenModel::prefill(ContextId cid, const std::vector<std::int32_t>& ids)
     if (prime) { run.resid = &resid; }
     const int piece = hc_piece_(n);
     const HcTaps taps = hc_taps_begin_(cid, n, piece);
+    if (taps.trows > 0 && taps.buf.empty()) { return {}; }
     // Each piece's n-gram rows read under the one before it
     // (VPIPE_QWEN_PLE_AHEAD=0: each at its own forward, an A/B).
     HcPleAhead ple_ahead;
@@ -10453,6 +10474,7 @@ MetalQwenModel::prefill(ContextId cid, const std::vector<std::int32_t>& ids)
       _muxer->fetch_text(std::span<const std::int32_t>(ids.data(), ids.size()));
   if (emb.empty()) { return {}; }
   SharedBuffer x = _mc->make_shared_buffer((std::size_t)n * _cfg.hidden * 2);
+  if (x.empty()) { return {}; }
   std::memcpy(x.contents(), emb.contents(), (std::size_t)n * _cfg.hidden * 2);
   // MTP prefix seed (opt-in: set_mtp_prefix_seed; VPIPE_MTP_NO_SEED hard-off):
   // ask forward_chunk_ for the per-position post-norm hiddens and remember the
@@ -10472,6 +10494,7 @@ MetalQwenModel::prefill(ContextId cid, const std::vector<std::int32_t>& ids)
     tl = _dflash->config().target_layer_ids;
     taps = _mc->make_shared_buffer(tl.size() * (std::size_t)trows *
                                    _cfg.hidden * 2);
+    if (taps.empty()) { return {}; }
   }
   const bool tapping = !taps.empty();
   // A long prompt goes in pieces -- unless the MTP seed or the DFlash taps
@@ -10495,12 +10518,14 @@ MetalQwenModel::prefill(ContextId cid, const std::vector<std::int32_t>& ids)
     // recycled, and a recycled one must not see the last conversation.
     if (pos0 == 0) { _dflash_cid = {}; }
     dflash_bind_ctx_(cid);
-    metal_compute::CommandStream st = _mc->make_command_stream();
-    {
-      ComputeEncoder enc = st.begin_compute();
-      _dflash->encode_ingest(enc, taps, trows, 0, trows, pos0 + n - trows);
+    QwenSubmission work(spec_stream_());
+    if (work.enc.valid()) {
+      _dflash->encode_ingest(work.enc, taps, trows, 0, trows, pos0 + n - trows);
     }
-    st.commit().wait();
+    if (!work.finish()) {
+      _dflash_cid = {};
+      return {};
+    }
   }
   return r;
 }
@@ -10520,6 +10545,7 @@ MetalQwenModel::prefill_multimodal(ContextId cid,
     _Float16 h = (_Float16)f; std::uint16_t b; std::memcpy(&b, &h, 2); return b;
   };
   SharedBuffer x = _mc->make_shared_buffer((std::size_t)n * H * 2);
+  if (x.empty()) { return {}; }
   auto* xp = static_cast<std::uint16_t*>(x.contents());
   for (std::size_t i = 0; i < (std::size_t)n * H; ++i) {
     xp[i] = store_elt(embeddings[i]);
@@ -10671,6 +10697,7 @@ MetalQwenModel::forward_pieces_(ContextId cid, const SharedBuffer& x, int n)
   for (int r0 = 0; r0 < n; r0 += size) {
     const int m = std::min(size, n - r0);
     SharedBuffer part = _mc->make_shared_buffer((std::size_t)m * rowb);
+    if (part.empty()) { return {}; }
     std::memcpy(part.contents(),
                 static_cast<const std::uint8_t*>(x.contents())
                     + (std::size_t)r0 * rowb,
@@ -11429,8 +11456,14 @@ MetalQwenModel::decode_embedding_hidden(
   const auto t_enc0 = std::chrono::steady_clock::now();
   // The model's kept stream, as the batched step's (a row a call).
   metal_compute::CommandStream& stream = spec_stream_();
+  struct ReleaseSlot {
+    RawStream* raw;
+    ~ReleaseSlot() { if (raw) { raw->discard_pending(); } }
+  } release{_rs.get()};
+  QwenSubmission work(stream);
   {
-    ComputeEncoder enc = stream.begin_compute();
+    auto& enc = work.enc;
+    if (!enc.valid()) { return nullptr; }
     encode_decode_step_(enc, cid, pos, rpos, page_off, n_pages, slot, _pgtab,
                         0, /*return_hidden=*/true, &stream);
     // Fuse the caller's dispatches (MOSS heads) into the same command buffer,
@@ -11440,8 +11473,7 @@ MetalQwenModel::decode_embedding_hidden(
     }
   }
   const auto t_enc1 = std::chrono::steady_clock::now();
-  stream.commit().wait();
-  if (_rs && _rs->failed) { return nullptr; }
+  if (!work.finish() || (_rs && _rs->failed)) { return nullptr; }
   if (kProf) {
     static double enc_ms = 0.0, gpu_ms = 0.0;
     static int cnt = 0;
@@ -11512,7 +11544,7 @@ MetalQwenModel::forward_chunk_(ContextId cid, const SharedBuffer& x, int n,
   const int Hk = c.gdn_k_heads, K = c.gdn_conv_kernel, ffn = c.ffn_inner;
   const float eps = c.rms_eps;
   const float scale = 1.0f / std::sqrt((float)D);
-  ensure_decode_scratch_();   // also tunes the decode + prefill attention sets
+  if (!ensure_decode_scratch_() || _pgtab.empty()) { return {}; }
   tune_prefill_set_(n);       // ... or, for head dim 128, here
   tune_mma_band_(n);          // and whether a tall GEMM goes in row bands
   tune_gdn_ndv_(n);           // and the DeltaNet step's dv rows a simdgroup
@@ -11565,7 +11597,13 @@ MetalQwenModel::forward_chunk_(ContextId cid, const SharedBuffer& x, int n,
   static const bool kPProf =
       std::getenv("VPIPE_QWEN_PREFILL_PROFILE") != nullptr;
   const auto t_p0 = std::chrono::steady_clock::now();
-  auto buf = [&](std::size_t e) { return _mc->make_shared_buffer(e * 2); };
+  bool missing = false;
+  auto scratch = [&](std::size_t bytes) {
+    auto b = _mc->make_shared_buffer(bytes);
+    if (bytes && b.empty()) { missing = true; }
+    return b;
+  };
+  auto buf = [&](std::size_t e) { return scratch(e * 2); };
   SharedBuffer hn = buf((std::size_t)n * H);
   // MTP prefix seed: all-position post-norm hiddens [n, H], filled in-band.
   SharedBuffer ah;
@@ -11588,8 +11626,8 @@ MetalQwenModel::forward_chunk_(ContextId cid, const SharedBuffer& x, int n,
   SharedBuffer convout = buf((std::size_t)n * Cd);
   SharedBuffer gq = buf((std::size_t)n * keyd), gk = buf((std::size_t)n * keyd),
                gv = buf((std::size_t)n * vald);
-  SharedBuffer gbuf = _mc->make_shared_buffer((std::size_t)n * Hv * 4);
-  SharedBuffer betabuf = _mc->make_shared_buffer((std::size_t)n * Hv * 4);
+  SharedBuffer gbuf = scratch((std::size_t)n * Hv * 4);
+  SharedBuffer betabuf = scratch((std::size_t)n * Hv * 4);
   SharedBuffer ygdn = buf((std::size_t)n * vald), normout = buf((std::size_t)n * vald);
   SharedBuffer sg = buf((std::size_t)n * ffn);
   SharedBuffer logits = buf((std::size_t)c.vocab);
@@ -11598,7 +11636,7 @@ MetalQwenModel::forward_chunk_(ContextId cid, const SharedBuffer& x, int n,
   // empty (unused). Allocated only when is_moe().
   const int moe_np = c.is_moe() ? n * c.top_k : 0;
   auto i32n = [&](std::size_t e) {
-    return _mc->make_shared_buffer(e * sizeof(std::int32_t));
+    return scratch(e * sizeof(std::int32_t));
   };
   SharedBuffer moe_logits = c.is_moe()
       ? buf((std::size_t)n * c.n_experts) : SharedBuffer{};
@@ -11672,19 +11710,12 @@ MetalQwenModel::forward_chunk_(ContextId cid, const SharedBuffer& x, int n,
   const bool want_preds = verify_all && preds_out != nullptr;
   SharedBuffer vlogits = want_preds ? buf((std::size_t)n * c.vocab)
                                     : SharedBuffer{};
-  SharedBuffer vamax = want_preds
-      ? _mc->make_shared_buffer((std::size_t)n * sizeof(std::int32_t))
-      : SharedBuffer{};
+  SharedBuffer vamax = want_preds ? i32n(n) : SharedBuffer{};
   // Native k-quant prefill: a second [n, ffn] MLP temp (gate -> sg, up ->
   // this, then SwiGLU); the dense GEMM weight scratch _w_deq is shared.
   SharedBuffer kqubuf =
       (_kquant || _mixed || _dense) ? buf((std::size_t)n * ffn)
                                     : SharedBuffer{};
-  auto ensure_wdeq = [&](std::size_t elems) {
-    if (_w_deq.empty() || _w_deq.byte_size() < elems * 2) {
-      _w_deq = _mc->make_shared_buffer(elems * 2);
-    }
-  };
   // Interleaved gate|up output [n, 2*ffn] for the matrix-core MLP path
   // (dense matmul2d then swiglu_interleaved -> sg). Only when used.
   const bool mma_mlp = _use_mma && n >= _mma_min_m;
@@ -11722,14 +11753,28 @@ MetalQwenModel::forward_chunk_(ContextId cid, const SharedBuffer& x, int n,
     dbgLogits = buf((std::size_t)c.vocab);
   }
 
+  if (missing) { return {}; }
   const auto t_alloc = std::chrono::steady_clock::now();
   // Prefill streaming (Config::stream_layers): the streamed layer currently
   // resident, so the loop can free its predecessor and the tail can be
   // dropped once the GPU is done with it. -1 = none.
   int streamed_live = -1;
+  const bool raw_stream = _rs != nullptr && _rs->streaming && win == nullptr;
+  // Destroyed after the submission has drained, even on an early return.
+  struct ReleaseLayers {
+    MetalQwenModel& model;
+    int& live;
+    RawStream* raw;
+    ~ReleaseLayers() {
+      if (raw) { raw->discard_pending(); }
+      if (live >= 0) { model.free_layer_(live); }
+    }
+  } release{*this, streamed_live, raw_stream ? _rs.get() : nullptr};
   metal_compute::CommandStream stream = _mc->make_command_stream();
-  {
-    ComputeEncoder enc = stream.begin_compute();
+  QwenSubmission work(stream);
+  try {
+    ComputeEncoder& enc = work.enc;
+    if (!enc.valid()) { return {}; }
     auto tap = [&](const SharedBuffer& src, const SharedBuffer& dst,
                    int count) {
       enc.set_function(_fn_copy);
@@ -11804,10 +11849,7 @@ MetalQwenModel::forward_chunk_(ContextId cid, const SharedBuffer& x, int n,
           ++_i8_count;
           return;
         }
-        const std::size_t need = (std::size_t)N * Kk * 2;  // compute-elt bytes
-        if (_w_deq.empty() || _w_deq.byte_size() < need) {
-          _w_deq = _mc->make_shared_buffer(need);
-        }
+        if (!ensure_dequant_(enc, (std::size_t)N * Kk)) { return; }
         // dequant: (w, s, b) -> _w_deq[N,Kk], one thread per u32 word (8
         // values at w4, 4 at w8).
         if (!_skip_dequant) {
@@ -11979,7 +12021,6 @@ MetalQwenModel::forward_chunk_(ContextId cid, const SharedBuffer& x, int n,
     // Raw-source streaming (metal-qwen-raw-layers.h): a streamed layer is
     // read into a slot and rebuilt in its own command buffer. A window's
     // caller builds its group itself, so windows take the old branch.
-    const bool raw_stream = _rs != nullptr && _rs->streaming && win == nullptr;
     if (raw_stream) {
       // Taps-only forwards stop at their deepest tap: that is where the
       // next streamed read wraps to this prefill's successor.
@@ -11988,22 +12029,21 @@ MetalQwenModel::forward_chunk_(ContextId cid, const SharedBuffer& x, int n,
                              : L_end);
     }
     for (int V = L_begin; V < L_end; ++V) {
+      if (!enc.valid()) { return {}; }
       const int L = c.visit_layer(V);
       if (raw_stream) {
         if (!_rs->finish(stream, enc)) { return {}; }
-        if (_rs->streamed(L) && !_rs->enter(L, stream, enc)) { return {}; }
+        if (_rs->streamed(L) && !_rs->enter(L, enc)) { return {}; }
       } else if (_stream_layers && L >= _pinned_layers && win == nullptr) {
         // This layer's weights are not resident. Close the command buffer
         // FIRST: the dispatches already encoded still read the previous
         // layer's buffers, and freeing them under an open encoder frees
         // memory the GPU has not finished with.
-        enc.end();
-        stream.commit().wait();
+        if (!work.reopen()) { return {}; }
         if (streamed_live >= 0) { free_layer_(streamed_live); }
         streamed_live = -1;
         if (!build_layer_(L)) { return {}; }
         streamed_live = L;
-        enc = stream.begin_compute();
       }
       Layer& ly = _layers[L];
       if (_visit_hook) { _visit_hook(enc, V, x, 0, n, q_offset); }
@@ -12021,7 +12061,7 @@ MetalQwenModel::forward_chunk_(ContextId cid, const SharedBuffer& x, int n,
         if (_kquant) {
           // q+k (q4_K) + v (q6_K) dequant'd into one f16 scratch, one dense
           // -> qfull[n, Nfqkv] (the exact [q|k|v] fused layout downstream).
-          ensure_wdeq((std::size_t)Nfqkv * H);
+          if (!ensure_dequant_(enc, (std::size_t)Nfqkv * H)) { return {}; }
           if (ly.qk_q4k_aff) {
             adequant_g32_(enc, ly.qk_aw, ly.qk_as, ly.qk_ab, 0, ly.kqk_n, H);
           } else {
@@ -12033,7 +12073,7 @@ MetalQwenModel::forward_chunk_(ContextId cid, const SharedBuffer& x, int n,
           // q|k|v each its own bits -> one f16 scratch [Nfqkv,H], one dense
           // -> qfull[n, Nfqkv] (the same [q|k|v] layout downstream slices).
           // (A uniform-base-width layer is fused -> the qmm else below.)
-          ensure_wdeq((std::size_t)Nfqkv * H);
+          if (!ensure_dequant_(enc, (std::size_t)Nfqkv * H)) { return {}; }
           adequant_(enc, ly.qw, ly.qs, ly.qb, ly.q_bits, 0, qdo, H);
           adequant_(enc, ly.kw, ly.ks, ly.kb, ly.k_bits,
                     (std::size_t)qdo * H, kd, H);
@@ -12250,7 +12290,7 @@ MetalQwenModel::forward_chunk_(ContextId cid, const SharedBuffer& x, int n,
         if (_kquant) {
           // qkv (q5_K) + z (q4_K) dequant'd, a|b (f16) copied, into one f16
           // scratch -> one dense GEMM -> mixqkv[n, Nf] (the fused layout).
-          ensure_wdeq((std::size_t)Nf * H);
+          if (!ensure_dequant_(enc, (std::size_t)Nf * H)) { return {}; }
           kdequant_(enc, ly.kqkv_t, ly.kqkv, 0, Cd * H);
           kdequant_(enc, ly.kqz_t, ly.kqz, (std::size_t)Cd * H, vald * H);
           kcopy_(enc, ly.kqab, (std::size_t)(Cd + vald) * H, 2 * Hv * H);
@@ -12258,7 +12298,7 @@ MetalQwenModel::forward_chunk_(ContextId cid, const SharedBuffer& x, int n,
         } else if (_mixed) {
           // qkv|z|a|b each its own bits -> one f16 scratch [Nf,H], one dense
           // GEMM -> mixqkv[n, Nf] (the fused qkv|z|a|b layout).
-          ensure_wdeq((std::size_t)Nf * H);
+          if (!ensure_dequant_(enc, (std::size_t)Nf * H)) { return {}; }
           adequant_(enc, ly.iqw, ly.iqs, ly.iqb, ly.qkv_bits, 0, Cd, H);
           adequant_(enc, ly.izw, ly.izs, ly.izb, ly.z_bits,
                     (std::size_t)Cd * H, vald, H);
@@ -12437,10 +12477,7 @@ MetalQwenModel::forward_chunk_(ContextId cid, const SharedBuffer& x, int n,
                                        4, gu_full, 0, n, N2, H))) {
             ++_i8_count;
           } else {
-            const std::size_t need = (std::size_t)N2 * H * 2;
-            if (_w_deq.empty() || _w_deq.byte_size() < need) {
-              _w_deq = _mc->make_shared_buffer(need);
-            }
+            if (!ensure_dequant_(enc, (std::size_t)N2 * H)) { return {}; }
             if (!_skip_dequant) {
               enc.set_function(_fn_dequant);
               enc.set_buffer(0, ly.guw); enc.set_buffer(1, ly.gus);
@@ -12523,10 +12560,7 @@ MetalQwenModel::forward_chunk_(ContextId cid, const SharedBuffer& x, int n,
                                        H))) {
             ++_i8_count;
           } else {
-            const std::size_t need = (std::size_t)N2 * H * 2;
-            if (_w_deq.empty() || _w_deq.byte_size() < need) {
-              _w_deq = _mc->make_shared_buffer(need);
-            }
+            if (!ensure_dequant_(enc, (std::size_t)N2 * H)) { return {}; }
             if (!_skip_dequant) {
               enc.set_function(c.quant_bits == 8 ? _fn_dequant8
                                                  : _fn_dequant);
@@ -12658,7 +12692,7 @@ MetalQwenModel::forward_chunk_(ContextId cid, const SharedBuffer& x, int n,
       // LM path, which needs the final norm + lm_head.
       if (stop_after_layer >= 0 && V >= stop_after_layer) { break; }
     }
-    if (raw_stream && !_rs->finish(stream, enc)) { return {}; }
+    if (!enc.valid() || (raw_stream && !_rs->finish(stream, enc))) { return {}; }
 
     if (!last_window) {
       // A window before the sequence's last: the residual stream in `x`
@@ -12721,15 +12755,14 @@ MetalQwenModel::forward_chunk_(ContextId cid, const SharedBuffer& x, int n,
     // post-norm hiddens). Encoded in this same buffer so no extra round-trip.
     if (allhidden_out && last_window) {
       ah = buf((std::size_t)n * H);
+      if (ah.empty()) { return {}; }
       rms(x, 0, _final_ln, ah, 0, n, H);
     }
+  } catch (const std::bad_alloc&) {
+    return {};
   }
   const auto t_enc = std::chrono::steady_clock::now();
-  stream.commit().wait();
-  // The last streamed layer, now that the GPU has consumed it. Held until
-  // here rather than freed at the loop's end because the final norm +
-  // lm_head were encoded into the same command buffer.
-  if (streamed_live >= 0) { free_layer_(streamed_live); }
+  if (!work.finish()) { return {}; }
   if (kLayerDump != nullptr) {
     const std::string pre = kLayerDump;
     auto wr = [&](const std::string& nm, const SharedBuffer& b, int cnt) {
@@ -12926,10 +12959,7 @@ MetalQwenModel::head_qmm_(ComputeEncoder& enc, int m, const SharedBuffer& w,
 {
   if (_use_mma && m >= _mma_min_m && !s.empty() && _mtp.deq.valid() &&
       bits == _mtp.lyr.q_bits) {
-    const std::size_t need = (std::size_t)N * K * 2;
-    if (_w_deq.empty() || _w_deq.byte_size() < need) {
-      _w_deq = _mc->make_shared_buffer(need);
-    }
+    if (!ensure_dequant_(enc, (std::size_t)N * K)) { return; }
     enc.set_function(_mtp.deq);
     enc.set_buffer(0, w); enc.set_buffer(1, s); enc.set_buffer(2, b);
     enc.set_buffer(3, _w_deq);
@@ -13025,7 +13055,7 @@ MetalQwenModel::mtp_verify_chunk_(ContextId cid, const SharedBuffer& x, int n,
                                   const std::function<void(ComputeEncoder&)>&
                                       pre_commit,
                                   const VerifyOpts* vo)
-{
+try {
   // A looped stack (Config::visits) verifies through verify_rows_hidden
   // alone: the backbone's own head, at most 8 rows, the GDN ring on.
   const bool looped = _cfg.looped();
@@ -13035,7 +13065,7 @@ MetalQwenModel::mtp_verify_chunk_(ContextId cid, const SharedBuffer& x, int n,
   }
   // The verify forward has no rotation (see _prism): a speculative decode
   // of such a model is refused here, as a failed verify.
-  if (_prism) { return false; }
+  if (_prism || _pgtab.empty()) { return false; }
   KsScopeGuard ks_scope(*this, KsScope::kVerify);
   // Leviathan-Chen mode: expose the full verifier + MTP-head logits so
   // mtp_decode can do the ratio test + residual/bonus sampling on the host.
@@ -13049,11 +13079,11 @@ MetalQwenModel::mtp_verify_chunk_(ContextId cid, const SharedBuffer& x, int n,
     if (_lc_mlogits.byte_size() < need) {
       _lc_mlogits = _mc->make_shared_buffer(need);
     }
-    if (_lc_vlogits.empty() || _lc_mlogits.empty()) { lc_mode = false; }
+    if (_lc_vlogits.empty() || _lc_mlogits.empty()) { return false; }
     if (lc_mode && mtp_preds2 != nullptr &&     // depth-2: the chained q2
         _lc_mlogits2.byte_size() < need) {
       _lc_mlogits2 = _mc->make_shared_buffer(need);
-      if (_lc_mlogits2.empty()) { lc_mode = false; }
+      if (_lc_mlogits2.empty()) { return false; }
     }
   }
   // Direct-quantized batched verify. One forward over the n drafts, a per-
@@ -13092,7 +13122,12 @@ MetalQwenModel::mtp_verify_chunk_(ContextId cid, const SharedBuffer& x, int n,
     const int cap = _ctx->next_append_capacity(cid);
     const int cnt = std::min(n - written, cap);
     ContextManager::AppendSlot s = _ctx->append(cid, cnt);
-    if (!s.valid()) { return false; }
+    if (!s.valid()) {
+      if (vo && vo->no_space) {
+        *vo->no_space = cap > 0 && _ctx->free_page_count() == 0;
+      }
+      return false;
+    }
     if (q_offset < 0) { q_offset = s.position; }
     chunks.push_back({(std::size_t)s.page_id.v * _ctx->page_stride_bytes(),
                       s.slot_offset, written, cnt});
@@ -13111,7 +13146,9 @@ MetalQwenModel::mtp_verify_chunk_(ContextId cid, const SharedBuffer& x, int n,
   const std::size_t rows_cap = (std::size_t)std::max(n, kQmvBatchMaxRows);
   auto pbuf = [&](int slot, std::size_t per_row,
                   std::size_t esz = 2) -> const SharedBuffer& {
-    return verify_scratch_((std::size_t)slot, rows_cap * per_row * esz);
+    const auto& b = verify_scratch_((std::size_t)slot, rows_cap * per_row * esz);
+    if (b.empty()) { throw std::bad_alloc(); }
+    return b;
   };
   const SharedBuffer& hn = pbuf(0, (std::size_t)H);
   const SharedBuffer& qraw = pbuf(1, (std::size_t)qdo);
@@ -13246,22 +13283,23 @@ MetalQwenModel::mtp_verify_chunk_(ContextId cid, const SharedBuffer& x, int n,
       (std::getenv("VPIPE_MTP_VPROFILE") != nullptr);
   std::chrono::steady_clock::time_point t_phase;
   const auto t_v1 = vclk::now();
-  metal_compute::CommandStream& stream = spec_stream_();
+  QwenSubmission work(spec_stream_());
   {
-    ComputeEncoder enc = stream.begin_compute();
+    auto& enc = work.enc;
+    if (!enc.valid()) { return false; }
     if (vo != nullptr && vo->prologue) { vo->prologue(enc); }
+    if (!enc.valid()) { return false; }
     // Verify sub-profile: close the current segment (end+commit+wait), credit
     // its wall time to `acc`, open a fresh command buffer. The lambdas below +
     // the vqmm_/kqmv_batch_ helpers re-read `enc` each call, so the re-seat is
     // transparent. No-op when vprof is off (one command buffer, no perturb).
     auto vp_split = [&](double& acc) {
-      if (!vprof) { return; }
-      enc.end();
-      stream.commit().wait();
+      if (!vprof) { return true; }
+      if (!work.reopen()) { return false; }
       const auto t = std::chrono::steady_clock::now();
       acc += std::chrono::duration<double, std::milli>(t - t_phase).count();
       t_phase = t;
-      enc = stream.begin_compute();
+      return true;
     };
     auto rms = [&](const SharedBuffer& xin, std::size_t xoff,
                    const SharedBuffer& w, const SharedBuffer& y,
@@ -13925,7 +13963,7 @@ MetalQwenModel::mtp_verify_chunk_(ContextId cid, const SharedBuffer& x, int n,
         }
       }
     }
-    vp_split(_vstats.vp_main);   // main 36-layer forward over the n drafts
+    if (!vp_split(_vstats.vp_main)) { return false; }
     // Final norm + per-position lm_head (direct quantized, M=n) + the verifier's
     // per-position DECISION -> vamax[k] (the token after drafts[0..k]). Greedy:
     // argmax. Speculative sampling: a token sampled from P at slot q_offset+k+1,
@@ -13959,6 +13997,7 @@ MetalQwenModel::mtp_verify_chunk_(ContextId cid, const SharedBuffer& x, int n,
       const int cnt = n * c.vocab, zero = 0;
       if (_row_hash_buf.byte_size() < (std::size_t)cnt * 2) {
         _row_hash_buf = _mc->make_shared_buffer((std::size_t)cnt * 2);
+        if (_row_hash_buf.empty()) { return false; }
       }
       enc.set_function(_fn_copy);
       enc.set_buffer(0, vlogits); enc.set_buffer(1, _row_hash_buf);
@@ -13993,7 +14032,7 @@ MetalQwenModel::mtp_verify_chunk_(ContextId cid, const SharedBuffer& x, int n,
     }
 
     // final norm + verifier lm_head + per-pos decision
-    vp_split(_vstats.vp_vhead);
+    if (!vp_split(_vstats.vp_vhead)) { return false; }
     // ---- Fused MTP head (the "verify is a decode step that drafts") ----
     // At each position i: combined = fc_e@norm_e(embed(P_i)) + fc_h@norm_h(H_i),
     // one full-attn MTP layer (its own KV), then argmax(lm_head(mtp.norm(.))) =
@@ -14263,7 +14302,7 @@ MetalQwenModel::mtp_verify_chunk_(ContextId cid, const SharedBuffer& x, int n,
     }   // !hidden_only
   }
   const auto t_v2 = vclk::now();
-  stream.commit().wait();
+  if (!work.finish()) { return false; }
   if (_row_hash_on && !_row_hash_buf.empty()) {
     const auto* r = static_cast<const unsigned char*>(_row_hash_buf.contents());
     const std::size_t rb = (std::size_t)c.vocab * 2;
@@ -14327,6 +14366,9 @@ MetalQwenModel::mtp_verify_chunk_(ContextId cid, const SharedBuffer& x, int n,
     for (int k = 0; k < n; ++k) { (*vo->mtp_preds3)[(std::size_t)k] = mp[k]; }
   }
   return true;
+} catch (const std::bad_alloc&) {
+  _vs_head = false;
+  return false;
 }
 
 bool
@@ -14356,7 +14398,7 @@ MetalQwenModel::take_verify_profile(double ms[3], long* n)
   _vstats.vp_n = 0;
 }
 
-void
+bool
 MetalQwenModel::gdn_replay_(ContextId cid, int keep, const GdnVerifyCache& gc)
 {
   // Re-advance every linear layer's GDN recurrent state to S_keep using the
@@ -14364,7 +14406,7 @@ MetalQwenModel::gdn_replay_(ContextId cid, int keep, const GdnVerifyCache& gc)
   // state to the round's S0 snapshot). Same kernels + same inputs as the
   // verify's first `keep` tokens -> bit-identical state. No attention /
   // projections / lm_head.
-  if (keep <= 0 || gc.layers.empty()) { return; }
+  if (keep <= 0 || gc.layers.empty()) { return true; }
   const Config& c = _cfg;
   const int Cd = c.gdn_conv_dim, keyd = c.key_dim(), vald = c.value_dim();
   const int Hv = c.gdn_v_heads, Dv = c.gdn_v_dim;
@@ -14372,13 +14414,15 @@ MetalQwenModel::gdn_replay_(ContextId cid, int keep, const GdnVerifyCache& gc)
   auto buf = [&](std::size_t e) { return _mc->make_shared_buffer(e * 2); };
   SharedBuffer convout = buf((std::size_t)keep * Cd);
   SharedBuffer ygdn = buf((std::size_t)keep * vald);
+  if (convout.empty() || ygdn.empty()) { return false; }
   const std::size_t kb_off = (std::size_t)keep * keyd * 2;
   const std::size_t vb_off = 2 * kb_off;
   const bool gdn4 =
       _fn_gdn_step_ndv4.valid() && (Dv % 4 == 0) && !_gdn_force_v1;
-  metal_compute::CommandStream& stream = spec_stream_();
+  QwenSubmission work(spec_stream_());
   {
-    ComputeEncoder enc = stream.begin_compute();
+    auto& enc = work.enc;
+    if (!enc.valid()) { return false; }
     for (std::size_t gi = 0; gi < gc.layers.size(); ++gi) {
       const int L = gc.layers[gi];
       const Layer& ly = _layers[(std::size_t)L];
@@ -14406,7 +14450,7 @@ MetalQwenModel::gdn_replay_(ContextId cid, int keep, const GdnVerifyCache& gc)
       enc.dispatch({32, gdn_dvy, (unsigned)Hv}, {32, 4, 1});
     }
   }
-  stream.commit().wait();
+  return work.finish();
 }
 
 std::vector<float>
@@ -14986,7 +15030,7 @@ MetalQwenModel::mtp_seed_prefix_(std::int32_t first_token)
   // (tail0 + i + 1); the last seeded position uses the decode's first token.
   SharedBuffer ids =
       _mc->make_shared_buffer((std::size_t)M * sizeof(std::int32_t));
-  if (ids.empty()) { return 0; }
+  if (ids.empty()) { mtp_ctx_reset_(); return 0; }
   auto* idp = static_cast<std::int32_t*>(ids.contents());
   for (int i = 0; i < M; ++i) {
     const int t = tail0 + i;
@@ -15005,17 +15049,19 @@ MetalQwenModel::mtp_seed_prefix_(std::int32_t first_token)
   SharedBuffer vbuf = buf((std::size_t)M * kd);
   SharedBuffer kt = buf((std::size_t)M * kd);
   SharedBuffer vt = buf((std::size_t)M * kd);
-  if (emb_P.empty() || hn.empty() || mqfull.empty() || kt.empty()
-      || vt.empty()) {
+  if (emb_P.empty() || hn.empty() || mqfull.empty() || kt.empty() ||
+      vt.empty() || mnorm_e.empty() || mnorm_h.empty() || mcomb.empty() ||
+      mctmp.empty() || kbuf.empty() || vbuf.empty()) {
+    mtp_ctx_reset_();
     return 0;
   }
   const std::size_t hsrc_off = (std::size_t)tail0 * H * 2;   // tail of _mtp_h
 
   // The verify's kept stream: a new queue's first buffer waits ~5.5 ms on
   // the M5 Ultra before the GPU starts it.
-  metal_compute::CommandStream& stream = spec_stream_();
+  QwenSubmission work(spec_stream_());
   {
-    ComputeEncoder enc = stream.begin_compute();
+    auto& enc = work.enc;
     auto rms = [&](const SharedBuffer& xin, std::size_t xoff,
                    const SharedBuffer& w, const SharedBuffer& y,
                    std::size_t yoff, int R, int Hd) {
@@ -15105,7 +15151,7 @@ MetalQwenModel::mtp_seed_prefix_(std::int32_t first_token)
                    {(unsigned)D, 1, 1});
     }
   }
-  stream.commit().wait();
+  if (!work.finish()) { mtp_ctx_reset_(); return -1; }
   return M;
 }
 
@@ -15242,7 +15288,7 @@ MetalQwenModel::mtp_decode(ContextId cid, std::int32_t first_token,
     // Prefix-seed the drafter's KV with the captured prompt (auto when an MTP
     // head + a text prefill preceded this; no-op otherwise). The head then
     // attends over the whole prompt from round 1, lifting draft acceptance.
-    mtp_seed_prefix_(first_token);
+    if (mtp_seed_prefix_(first_token) < 0) { return false; }
   }
   // The depth -- the head's chained applications a round, the next
   // round's drafts: draft_len 1 or 2 pins it (VPIPE_MTP_DRAFT_LEN over the
@@ -15323,6 +15369,11 @@ MetalQwenModel::mtp_decode(ContextId cid, std::int32_t first_token,
   if (use_ring && !_ctx->gdn_ring_begin(cid, dmax + 1)) {
     use_ring = false;
   }
+  struct EndRing {
+    ContextManager* ctx;
+    ContextId id;
+    ~EndRing() { if (ctx) { ctx->gdn_ring_end(id); } }
+  } end_ring{use_ring ? _ctx.get() : nullptr, cid};
   std::vector<int> glayers;
   std::vector<SharedBuffer> gconv, gssm;
   for (int L = 0; L < c.n_layers; ++L) {
@@ -15334,6 +15385,7 @@ MetalQwenModel::mtp_decode(ContextId cid, std::int32_t first_token,
     if (!use_ring) {
       gconv.push_back(_mc->make_shared_buffer(cs->byte_size()));
       gssm.push_back(_mc->make_shared_buffer(ss->byte_size()));
+      if (gconv.back().empty() || gssm.back().empty()) { return false; }
     }
   }
   auto snapshot_gdn = [&](bool save) {
@@ -15370,6 +15422,8 @@ MetalQwenModel::mtp_decode(ContextId cid, std::int32_t first_token,
           _mc->make_shared_buffer((std::size_t)maxK * Hv * 4));
       gcache.betabuf.push_back(
           _mc->make_shared_buffer((std::size_t)maxK * Hv * 4));
+      if (gcache.qkv.back().empty() || gcache.gbuf.back().empty() ||
+          gcache.betabuf.back().empty()) { return false; }
     }
   }
 
@@ -15478,10 +15532,7 @@ MetalQwenModel::mtp_decode(ContextId cid, std::int32_t first_token,
   if (fold_embed) {
     mtp_ids = _mc->make_shared_buffer((std::size_t)(dmax + 1) * 4);
     mtp_x = _mc->make_shared_buffer((std::size_t)(dmax + 1) * c.hidden * 2);
-    if (mtp_ids.empty() || mtp_x.empty()) {
-      if (use_ring) { _ctx->gdn_ring_end(cid); }
-      return false;
-    }
+    if (mtp_ids.empty() || mtp_x.empty()) { return false; }
   }
 
   bool terminate = false;   // stop token or caller abort
@@ -15507,6 +15558,8 @@ MetalQwenModel::mtp_decode(ContextId cid, std::int32_t first_token,
     SharedBuffer x_fetched;
     const SharedBuffer* xK = &mtp_x;
     VerifyOpts vo;
+    bool no_space = false;
+    vo.no_space = &no_space;
     if (fold_embed) {
       auto* idp = static_cast<std::int32_t*>(mtp_ids.contents());
       for (int i = 0; i < K; ++i) { idp[i] = drafts[(std::size_t)i]; }
@@ -15516,7 +15569,7 @@ MetalQwenModel::mtp_decode(ContextId cid, std::int32_t first_token,
     } else {
       x_fetched = _muxer->fetch_text(
           std::span<const std::int32_t>(drafts.data(), drafts.size()));
-      if (x_fetched.empty()) { break; }
+      if (x_fetched.empty()) { return false; }
       xK = &x_fetched;
     }
     if (!use_ring) { snapshot_gdn(/*save=*/true); }
@@ -15603,6 +15656,7 @@ MetalQwenModel::mtp_decode(ContextId cid, std::int32_t first_token,
         }
       }
     }
+    const int round_start = _ctx->seq_len_of(cid);
     const bool vok = mtp_verify_chunk_(cid, *xK, K, &preds, &mpreds,
                                        d2 ? &mpreds2 : nullptr, rope_delta,
                                        ctl.sampler, seed_slot0,
@@ -15621,8 +15675,10 @@ MetalQwenModel::mtp_decode(ContextId cid, std::int32_t first_token,
         (depth >= 3 && (int)mpreds3.size() != K)) {
       // Verify aborted: nothing committed this round. The ring's cursor never
       // advanced, so slot `cur` still holds S0 -- finalize it back to canonical.
-      if (use_ring) { _ctx->gdn_ring_end(cid); }
-      else { snapshot_gdn(/*save=*/false); }
+      const int extra = _ctx->seq_len_of(cid) - round_start;
+      if (extra > 0) { _ctx->kv_rollback(cid, extra); }
+      if (!use_ring) { snapshot_gdn(/*save=*/false); }
+      if (!no_space || out_ids.empty()) { return false; }
       break;
     }
     auto t_lc0 = mtp_clock::now();
@@ -15632,9 +15688,13 @@ MetalQwenModel::mtp_decode(ContextId cid, std::int32_t first_token,
     // token ids are now in _lc_out; read them into preds/mpreds(/mpreds2).
     if (lc_mode && gpu_lc) {
       if (lc_nofold) {
-        metal_compute::CommandStream& stream = spec_stream_();
-        { ComputeEncoder enc = stream.begin_compute(); encode_lc(enc); }
-        stream.commit().wait();
+        QwenSubmission lc(spec_stream_());
+        if (lc.enc.valid()) { encode_lc(lc.enc); }
+        if (!lc.finish()) {
+          _ctx->kv_rollback(cid, K);
+          if (!use_ring) { snapshot_gdn(/*save=*/false); }
+          return false;
+        }
       }
       const auto* o = static_cast<const std::int32_t*>(_lc_out.contents());
       for (int i = 0; i < K; ++i) {
@@ -15908,7 +15968,7 @@ MetalQwenModel::mtp_decode(ContextId cid, std::int32_t first_token,
         auto t_rr0 = mtp_clock::now();
         prof_snap_ms += prof_ms(t_rb0, t_rr0);
         if (keep > 0) {
-          gdn_replay_(cid, keep, gcache);
+          if (!gdn_replay_(cid, keep, gcache)) { return false; }
           prof_rerun_ms += prof_ms(t_rr0, mtp_clock::now());
           ++prof_reruns;
         }
@@ -15922,10 +15982,6 @@ MetalQwenModel::mtp_decode(ContextId cid, std::int32_t first_token,
       if (!ctl.on_round(fresh)) { terminate = true; }
     }
   }
-  // Finalize the GDN ring: O(1) handle-swap the cursor's (final committed) state
-  // into the canonical slot so the caller's assistant_close / next sync decode
-  // read the correct recurrent state. No-op when the ring was off.
-  if (use_ring) { _ctx->gdn_ring_end(cid); }
   if (accepted_out) { *accepted_out = accepted; }
   if (rounds_out) { *rounds_out = rounds; }
   if (mtp_prof) {
@@ -15987,7 +16043,9 @@ MetalQwenModel::mtp_teacher_force(ContextId cid,
   // matches the decode. cont[0] is the decode's first token (the last seeded
   // position's conditioning). VPIPE_MTP_NO_SEED disables the capture upstream,
   // leaving the decode-only ("no prefix") baseline for an A/B.
-  if (_mtp_persist && !cont.empty()) { mtp_seed_prefix_(cont[0]); }
+  if (_mtp_persist && !cont.empty() && mtp_seed_prefix_(cont[0]) < 0) {
+    return false;
+  }
 
   // GDN snapshot cache for the use_ring=false verify path. Teacher-forcing keeps
   // every token (keep==W each chunk), so the GDN advances in place and the cache
@@ -16318,14 +16376,20 @@ MetalQwenModel::rms_fn_(int Hd, std::size_t xoff, std::size_t yoff) const
   return vec ? _fn_rms_vec : _fn_rms;
 }
 
+bool
+MetalQwenModel::reuse_spec_stream_()
+{
+  static const bool reuse = [] {
+    const char* e = std::getenv("VPIPE_SPEC_STREAM");
+    return e == nullptr || std::atoi(e) != 0;
+  }();
+  return reuse;
+}
+
 metal_compute::CommandStream&
 MetalQwenModel::spec_stream_()
 {
-  static const bool fresh = [] {   // VPIPE_SPEC_STREAM=0: a stream a call
-    const char* e = std::getenv("VPIPE_SPEC_STREAM");
-    return e != nullptr && std::atoi(e) == 0;
-  }();
-  if (fresh || !_spec_stream.valid()) {
+  if (!reuse_spec_stream_() || !_spec_stream.valid()) {
     _spec_stream = _mc->make_command_stream();
   }
   return _spec_stream;
@@ -16493,6 +16557,10 @@ MetalQwenModel::encode_gdn_replay2_(ComputeEncoder& enc, ContextId cid,
   const std::size_t rcap = (std::size_t)std::max(keep, kQmvBatchMaxRows);
   const SharedBuffer& convout = verify_scratch_(40, rcap * Cd * 2);
   const SharedBuffer& ygdn = verify_scratch_(41, rcap * vald * 2);
+  if (convout.empty() || ygdn.empty()) {
+    enc.fail("cannot allocate the GDN replay buffers");
+    return;
+  }
   const std::size_t kb_off = (std::size_t)keep * keyd * 2;
   const std::size_t vb_off = 2 * kb_off;
   const bool gdn4 =
@@ -16505,7 +16573,10 @@ MetalQwenModel::encode_gdn_replay2_(ComputeEncoder& enc, ContextId cid,
     const SharedBuffer* cw = _ctx->conv_slot(cid, L, 1);
     const SharedBuffer* sr = _ctx->ssm_slot(cid, L, 0);
     const SharedBuffer* sw = _ctx->ssm_slot(cid, L, 1);
-    if (!cr || !cw || !sr || !sw) { continue; }
+    if (!cr || !cw || !sr || !sw) {
+      enc.fail("missing GDN replay slot");
+      return;
+    }
     enc.set_function(_fn_gdn_conv1d);
     enc.set_buffer(0, *cr); enc.set_buffer(1, gc.qkv[gi]);
     enc.set_buffer(2, ly.conv_w); enc.set_buffer(3, convout);
@@ -16564,6 +16635,7 @@ MetalQwenModel::dflash_decode(ContextId cid, std::int32_t first_token,
   // verify writes slot 1. Depth 2 = three slots, so a replay (0 -> 1)
   // followed by the next verify (1 -> 2) never writes what it reads.
   if (!_ctx->gdn_ring_begin(cid, 2)) { return false; }
+  DFlashRun run{*this, cid};
 
   const int H = c.hidden;
   const int nT = (int)dc.target_layer_ids.size();
@@ -16579,6 +16651,8 @@ MetalQwenModel::dflash_decode(ContextId cid, std::int32_t first_token,
         _mc->make_shared_buffer((std::size_t)Lb * c.gdn_v_heads * 4));
     gcache.betabuf.push_back(
         _mc->make_shared_buffer((std::size_t)Lb * c.gdn_v_heads * 4));
+    if (gcache.qkv.back().empty() || gcache.gbuf.back().empty() ||
+        gcache.betabuf.back().empty()) { return false; }
   }
   SharedBuffer taps =
       _mc->make_shared_buffer((std::size_t)nT * Lb * H * 2);
@@ -16586,7 +16660,6 @@ MetalQwenModel::dflash_decode(ContextId cid, std::int32_t first_token,
   SharedBuffer blk = _mc->make_shared_buffer((std::size_t)Lb * 4);
   SharedBuffer x = _mc->make_shared_buffer((std::size_t)Lb * H * 2);
   if (taps.empty() || ids.empty() || blk.empty() || x.empty()) {
-    _ctx->gdn_ring_end(cid);
     return false;
   }
   auto* idp = static_cast<std::int32_t*>(ids.contents());
@@ -16611,7 +16684,6 @@ MetalQwenModel::dflash_decode(ContextId cid, std::int32_t first_token,
     seen_buf = _mc->make_shared_buffer((std::size_t)c.vocab);
     seen_rows = _mc->make_shared_buffer((std::size_t)Lb * c.vocab);
     if (seen_buf.empty() || seen_rows.empty()) {
-      _ctx->gdn_ring_end(cid);
       return false;
     }
     seen_base = static_cast<std::uint8_t*>(seen_buf.contents());
@@ -16633,6 +16705,7 @@ MetalQwenModel::dflash_decode(ContextId cid, std::int32_t first_token,
   auto encode_owed = [&](ComputeEncoder& enc) {
     if (pend_keep > 0 && !vskip_(kVsReplay)) {
       encode_gdn_replay2_(enc, cid, pend_keep, gcache);
+      if (!enc.valid()) { return; }
       _ctx->gdn_ring_advance(cid);
       pend_keep = 0;
     }
@@ -16680,7 +16753,7 @@ MetalQwenModel::dflash_decode(ContextId cid, std::int32_t first_token,
     if (L >= 2) { _dflash->fill_block_ids(blkp, anchor, L); }
     auto draft_enc = [&](ComputeEncoder& enc) {
       encode_owed(enc);
-      if (L >= 2 && !vskip_(kVsDraft)) {
+      if (enc.valid() && L >= 2 && !vskip_(kVsDraft)) {
         _dflash->encode_draft(enc, *_dflash_hooks, blk, L, pos, ids, 1);
       }
     };
@@ -16688,6 +16761,8 @@ MetalQwenModel::dflash_decode(ContextId cid, std::int32_t first_token,
       _dflash_hooks->encode_embed(enc, ids, 0, x, L);
     };
     VerifyOpts vo;
+    bool no_space = false;
+    vo.no_space = &no_space;
     vo.tap_layers = &dc.target_layer_ids;
     vo.taps = &taps;
     vo.gdn_ring2 = true;
@@ -16703,12 +16778,9 @@ MetalQwenModel::dflash_decode(ContextId cid, std::int32_t first_token,
     const auto t0 = clk::now();
     if ((penal && !gpu_seen) || prof_split) {
       // The host's per-row seen-sets need the drafts read back first.
-      metal_compute::CommandStream& ds = spec_stream_();
-      {
-        ComputeEncoder enc = ds.begin_compute();
-        draft_enc(enc);
-      }
-      ds.commit().wait();
+      QwenSubmission draft(spec_stream_());
+      if (draft.enc.valid()) { draft_enc(draft.enc); }
+      if (!draft.finish()) { failed = true; break; }
       draft_ms += std::chrono::duration<double, std::milli>(
           clk::now() - t0).count();
     }
@@ -16748,7 +16820,7 @@ MetalQwenModel::dflash_decode(ContextId cid, std::int32_t first_token,
       // An append that failed part way leaves slots behind; give them back.
       const int extra = _ctx->seq_len_of(cid) - pos;
       if (extra > 0) { _ctx->kv_rollback(cid, extra); }
-      failed = true;
+      failed = !no_space || out_ids.empty();
       break;
     }
     ++st.rounds;
@@ -16807,15 +16879,12 @@ MetalQwenModel::dflash_decode(ContextId cid, std::int32_t first_token,
   }
   // Settle what the last round owes, so the context's state is the kept
   // tokens' and the drafter has seen them.
-  if (pend_keep > 0 || pend_rows > 0) {
-    metal_compute::CommandStream& fs = spec_stream_();
-    {
-      ComputeEncoder enc = fs.begin_compute();
-      encode_owed(enc);
-    }
-    fs.commit().wait();
+  if (!failed && (pend_keep > 0 || pend_rows > 0)) {
+    QwenSubmission tail(spec_stream_());
+    if (tail.enc.valid()) { encode_owed(tail.enc); }
+    failed = !tail.finish();
   }
-  _ctx->gdn_ring_end(cid);
+  run.ok = !failed;
   if (stats) { *stats = st; }
   if (std::getenv("VPIPE_DFLASH_PROFILE") != nullptr && st.rounds > 0) {
     std::printf("[dflash] %s block %s: %zu tokens in %ld rounds (%.2f a "
@@ -16922,7 +16991,7 @@ MetalQwenModel::dflash_decode(ContextId cid, std::int32_t first_token,
                   _vstats.vp_vhead / (double)_vstats.vp_n, _vstats.vp_n);
     }
   }
-  return !(failed && out_ids.empty());
+  return !failed;
 }
 
 }  // namespace vpipe::genai

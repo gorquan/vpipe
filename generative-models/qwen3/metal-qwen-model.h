@@ -1231,7 +1231,8 @@ public:
   // greedy loop, a sampler vs decode_pipelined with the same seed and
   // prime, penalties included). `block` overrides the drafter's trained
   // block size (2 .. its block_size; 0 = trained). False when no drafter
-  // is attached or a round failed before anything was kept.
+  // is attached or Metal execution failed. Already delivered tokens remain
+  // in out_ids; discard the failed context even when that prefix is nonempty.
   bool dflash_decode(ContextId cid, std::int32_t first_token, int n_steps,
                      std::vector<std::int32_t>& out_ids,
                      const MtpDecodeCtl& ctl = {}, int block = 0,
@@ -1333,6 +1334,7 @@ private:
 
   // Allocate the reused decode scratch buffers (lazy, first decode).
   bool ensure_decode_scratch_();
+  bool ensure_dequant_(metal_compute::ComputeEncoder& enc, std::size_t elems);
 
   // Lazily allocate the two-stage-argmax + histogram-sampler scratch (mirrors
   // MetalGemmaModel::ensure_scratch_'s _d_argmax_part/_d_smp_*). Allocated ONCE
@@ -2541,6 +2543,9 @@ private:
 
   // What the DFlash decode adds to mtp_verify_chunk_.
   struct VerifyOpts {
+    // Capacity exhaustion before the prologue is a normal short decode
+    // when earlier rounds already produced a prefix.
+    bool* no_space = nullptr;
     // Encoded FIRST in the verify's encoder, before the layer stack: the
     // previous round's GDN replay, the drafter's ingest + draft, and the
     // embed gather that fills `x` from the drafted ids -- so a whole round
@@ -2617,8 +2622,9 @@ private:
   // on the buffers after it), the GPU idle meanwhile -- every round, as
   // the verify made a stream a call. The synchronous decode steps take
   // it too (decode_step_fast, forward, decode_batched_step), which made a
-  // queue a token. Each user commits and waits before the next encodes,
-  // so they never share an open buffer.
+  // queue a token. Each user commits before the next encodes. HC may
+  // overlap draft and verify only while both use the same queue.
+  static bool reuse_spec_stream_();
   metal_compute::CommandStream& spec_stream_();
   // The RMSNorm kernel for a row of Hd at these byte offsets: the vector
   // one (rms_norm_vec_f16) for a hidden-size row -- 1024 <= Hd <= 8192,
@@ -2675,6 +2681,20 @@ private:
   // The target context the drafter's context cache describes; a prefill
   // or decode on another context resets it.
   ContextId _dflash_cid{};
+  // Finish the recurrent ring on every exit, after pending submissions
+  // drain. A partially written drafter cache cannot serve another request.
+  struct DFlashRun {
+    MetalQwenModel& model;
+    ContextId cid;
+    bool ok = false;
+    ~DFlashRun() {
+      model._ctx->gdn_ring_end(cid);
+      if (!ok) {
+        model._dflash_cid = {};
+        model._spec_stream = {};
+      }
+    }
+  };
   class DFlashHooks;                       // DFlashTarget over this model
   std::unique_ptr<DFlashHooks> _dflash_hooks;
   // Prefill rows worth tapping for the drafter: its widest window (every
@@ -2698,7 +2718,7 @@ private:
   // step), one command buffer. The caller resets the MTP ctx first. Tail-caps
   // to the MTP page (RoPE attention is shift-invariant, so a tail seeded at
   // slots 0.. keeps every relative distance). Returns the number of positions
-  // seeded (0 if no prefix was captured). Called at mtp_decode start (persist).
+  // seeded (0 for no seed, -1 on Metal execution failure).
   int mtp_seed_prefix_(std::int32_t first_token);
 
   // Direct quantized batched matmul y[m,N] = x[m,K] @ dequant_bits(w)^T,
@@ -2804,7 +2824,7 @@ private:
   // keep-token forward (token-exact). GDN-only -- no attention / projections /
   // lm_head -- so it replaces the full main-model re-forward the partial accept
   // used to pay.
-  void gdn_replay_(ContextId cid, int keep, const GdnVerifyCache& gc);
+  bool gdn_replay_(ContextId cid, int keep, const GdnVerifyCache& gc);
 
   // ---- Per-layer weight builder (shared by load() and streaming) -------
   // The dtype / fuse / interleave helpers that turn one layer's checkpoint
@@ -3374,6 +3394,7 @@ private:
   static bool hc_ple_ahead_();
   struct HcRun {
     HcVerify* verify = nullptr;
+    bool* no_space = nullptr;  // pool exhausted before encoding this verify
     // A prefill's n-gram rows read ahead: in, the rows of this forward's
     // ids where `ple_ahead` holds them (else read here, as ever); out, the
     // rows of `ple_next` (the next piece's ids) read into it once this

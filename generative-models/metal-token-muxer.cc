@@ -96,15 +96,18 @@ MetalTokenMuxer::fetch_text(std::span<const std::int32_t> ids) const
   }
   const int n = (int)ids.size();
   SharedBuffer idbuf = _mc->make_shared_buffer((std::size_t)n * 4);
+  if (idbuf.empty()) { return {}; }
   auto* idp = static_cast<std::int32_t*>(idbuf.contents());
   for (int i = 0; i < n; ++i) { idp[i] = ids[i]; }
 
   SharedBuffer out =
       _mc->make_shared_buffer((std::size_t)n * _hidden * 2);
+  if (out.empty()) { return {}; }
 
   metal_compute::CommandStream stream = _mc->make_command_stream();
   {
     ComputeEncoder enc = stream.begin_compute();
+    if (!enc.valid()) { return {}; }
     enc.set_function(_fn);
     if (_q6k) {
       // embed_gather_q6k_f16(ids, table, out, H); grid (H, n, 1).
@@ -139,7 +142,8 @@ MetalTokenMuxer::fetch_text(std::span<const std::int32_t> ids) const
                    {256, 1, 1});
     }
   }
-  stream.commit().wait();
+  auto fence = stream.commit();
+  if (!fence.valid() || !fence.wait_ok()) { return {}; }
   return out;
 }
 

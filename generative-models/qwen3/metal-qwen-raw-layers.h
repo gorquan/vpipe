@@ -218,10 +218,11 @@ struct MetalQwenModel::RawStream {
     return streaming && L >= 0 && L < (int)held.size() && !held[(size_t)L];
   }
   // Layer L streams. Commits what `enc` holds so far (the GPU starts on it
-  // while the read lands), acquires L's slot, opens a fresh encoder on
-  // `st`, encodes the build and binds the products as _layers[L].
-  bool enter(int L, metal_compute::CommandStream& st,
-             metal_compute::ComputeEncoder& enc);
+  // while the read lands), reopens it, acquires L's slot, encodes the
+  // build and binds the products as _layers[L].
+  bool enter(int L, metal_compute::ComputeEncoder& enc);
+  // Unbind a borrowed slot on an aborted forward, after the queue drains.
+  void discard_pending();
   // Finish the layer enter() bound, if any: commit it, prefetch the next
   // streamed layer under its GPU work, wait, keep it if the box can hold
   // it, unbind otherwise, and reopen `enc`. Call at the top of every layer
