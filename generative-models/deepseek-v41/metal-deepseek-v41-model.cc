@@ -2495,8 +2495,13 @@ MetalDeepseekV41Model::branch(CtxId parent, CtxId child)
     c.L[L].keys = dup(p.L[L].keys);
     c.L[L].keep = dup(p.L[L].keep);
     c.L[L].cap = p.L[L].cap;
+    // A compressed layer also needs pending rows, index keys and the
+    // history used by truncate(). Never publish a partial copy.
     if ((!p.L[L].ring.empty() && c.L[L].ring.empty()) ||
-        (!p.L[L].comp.empty() && c.L[L].comp.empty())) {
+        (!p.L[L].comp.empty() && c.L[L].comp.empty()) ||
+        (!p.L[L].pend.empty() && c.L[L].pend.empty()) ||
+        (!p.L[L].keys.empty() && c.L[L].keys.empty()) ||
+        (!p.L[L].keep.empty() && c.L[L].keep.empty())) {
       return false;
     }
   }
