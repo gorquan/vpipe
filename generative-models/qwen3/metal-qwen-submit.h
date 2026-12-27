@@ -18,12 +18,14 @@ public:
     if (!_finished) { abort_(); }
   }
 
-  // HC overlaps its draft with the host part of verification. That caller
-  // takes responsibility for waiting and retiring a failed stream.
-  [[nodiscard]] metal_compute::CommandStream::Fence submit() {
+  // HC and pipelined decode take responsibility for waiting and retiring
+  // a failed stream. Signal the next step only after closing this encoder.
+  [[nodiscard]] metal_compute::CommandStream::Fence submit(
+      const metal_compute::Event* signal = nullptr, std::uint64_t value = 0) {
     if (_finished) { return {}; }
     if (!enc.valid()) { abort_(); return {}; }
     enc.end();
+    if (signal) { _stream.encode_signal(*signal, value); }
     auto fence = _stream.commit();
     _finished = true;
     return fence;

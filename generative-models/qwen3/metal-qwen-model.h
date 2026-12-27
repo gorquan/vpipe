@@ -3073,11 +3073,9 @@ private:
   // The host's part of a cached layer's turn: the next layer's likeliest
   // experts ranked off its router's logits (`pred`, [M, E] in the compute
   // dtype; aw a row), then the cache's resolve of the M * top_k picks
-  // `ids` into `slots` (in place allowed). `why` set: the turn failed
-  // before it (reported, the slots zeroed: in bounds).
+  // `ids` into `slots` (in place allowed). Only after a successful turn.
   void x_resolve_(int Lx, int M, int aw, const std::int32_t* ids,
-                  const std::uint16_t* pred, std::int32_t* slots,
-                  std::string why);
+                  const std::uint16_t* pred, std::int32_t* slots);
   // THE CACHE'S TURN AS A HANDSHAKE (gpu-host-handshake.h): a decode
   // step's or a few rows' (a batched step, a verify) per-layer resolve
   // INSIDE the running command buffers -- the picks and the next layer's

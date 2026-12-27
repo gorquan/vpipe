@@ -338,6 +338,7 @@ TEST(metal_lm_smoke, dflash_rejects_failed_metal_work_and_retries) {
   Session sess;
   auto fx = load_fixture_(sess, 8, 64);
   ASSERT_TRUE(fx.model != nullptr);
+  if (!fx.model) { return; }
   auto& m = *fx.model;
   if (m.config().hc()) { return; }
   auto* cm = m.context_manager();
@@ -393,7 +394,8 @@ TEST(metal_lm_smoke, dflash_rejects_failed_metal_work_and_retries) {
   m.set_visit_hook({});
   ASSERT_TRUE(!out.empty() && out.size() < expected.size());
   EXPECT_TRUE(out == delivered);
-  EXPECT_TRUE(std::equal(out.begin(), out.end(), expected.begin()));
+  EXPECT_TRUE(out.size() <= expected.size() &&
+              std::equal(out.begin(), out.end(), expected.begin()));
   EXPECT_TRUE(cm->seq_len_of(bad) == (int)(ids.size() + out.size()));
   cm->release(bad);
   EXPECT_TRUE(faults == 3);

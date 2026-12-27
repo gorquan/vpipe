@@ -794,6 +794,76 @@ TEST(moe_expert_cache, the_handshake_keeps_the_resident_bits)
   EXPECT_TRUE(same(c));
 }
 
+// A dropped handshake normally repeats the step. A failed Metal submission
+// cannot be replayed: the saved input row itself might be incomplete.
+TEST(moe_expert_cache, a_failed_submission_cannot_retry_a_handshake)
+{
+  const char* path = std::getenv("VPIPE_QWEN35_MOE_TEST_MODEL_PATH");
+  if (!path || !*path) { return; }
+  const PinnedTuners pinned;
+  Session sess;
+  auto* mc = sess.metal_compute();
+  if (!mc || !mc->valid()) { return; }
+  ModelLoader loader(&sess);
+  auto cfg = loader.load_config(path);
+  ASSERT_TRUE(cfg.has_value());
+  if (!cfg) { return; }
+  auto c = MetalQwenModel::config_from(*cfg);
+  c.page_tokens = 512;
+  c.max_pages = 16;
+  c.expert_cache_bytes = (std::size_t)20 << 20;
+  auto m = MetalQwenModel::load(path, mc, c);
+  ASSERT_TRUE(m && m->expert_cache());
+  if (!m || !m->expert_cache()) { return; }
+  auto* cx = m->context_manager();
+  const std::vector<std::int32_t> prompt(64, 7);
+  auto fresh = [&] { return cx->branch(m->root_context()); };
+  auto ref = fresh();
+  const auto logits = m->prefill(ref, prompt);
+  ASSERT_TRUE(!logits.empty());
+  const auto expected = m->forward(ref, 15);
+  ASSERT_TRUE(!expected.empty());
+  cx->release(ref);
+
+  enum Path { kForward, kPipelined, kStreaming };
+  for (Path mode : {kForward, kPipelined, kStreaming}) {
+    auto bad = fresh();
+    ASSERT_TRUE(m->prefill(bad, prompt) == logits);
+    int visits = 0;
+    const int redos = m->xhs_redos();
+    m->set_visit_hook([&](metal_compute::ComputeEncoder& enc, int v,
+                          const auto&, std::size_t, int, int) {
+      if (v != 0 || ++visits != 1) { return; }
+      enc.set_function(metal_compute::ComputeFunction{});
+      enc.dispatch({1, 1, 1}, {1, 1, 1});
+    });
+    if (m->expert_handshake()) { m->xhs_drop_next(0); }
+    if (mode == kForward) {
+      EXPECT_TRUE(m->forward(bad, 15).empty());
+    } else if (mode == kPipelined) {
+      std::vector<std::int32_t> ids;
+      EXPECT_FALSE(m->decode_pipelined(bad, 15, 2, ids));
+      EXPECT_TRUE(ids.empty());
+    } else {
+      GpuSamplerParams sp;
+      sp.greedy = true;
+      ASSERT_TRUE(m->pdecode_begin(bad, 15, prompt, sp, 2));
+      if (m->pdecode_commit(bad)) { EXPECT_TRUE(m->pdecode_next(bad) < 0); }
+      m->pdecode_end(bad);
+      EXPECT_TRUE(cx->seq_len_of(bad) == (int)prompt.size());
+    }
+    m->set_visit_hook({});
+    EXPECT_TRUE(visits == 1 && m->xhs_redos() == redos);
+    cx->release(bad);
+    auto retry = fresh();
+    ASSERT_TRUE(m->prefill(retry, prompt) == logits);
+    EXPECT_TRUE(m->forward(retry, 15) == expected);
+    cx->release(retry);
+  }
+  std::printf("[moe_cache] rejected 3 failed steps, handshake %d\n",
+              m->expert_handshake());
+}
+
 namespace {
 
 std::size_t

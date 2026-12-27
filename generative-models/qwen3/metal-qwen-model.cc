@@ -6995,10 +6995,12 @@ MetalQwenModel::encode_decode_step_(
   xhs_rows_(enc, _d_x, 1, false);
   body();
   if (!xhs_end_(r)) {
-    // every buffer of the step run out, then the step again with commits
+    // A missed turn can be retried only if the GPU saved the input row.
+    if (!metal_compute::CommandStream::sync_and_reopen(enc)) {
+      if (ring > 0) { xhs_ring_off_(*_ctx, cid, false); }
+      return;
+    }
     ++_xhs_redos;
-    std::string why;
-    (void)metal_compute::CommandStream::sync_and_reopen(enc, &why);
     xhs_rows_(enc, _d_x, 1, true);
     _xhs_redo = true;
     body();
@@ -7310,6 +7312,7 @@ MetalQwenModel::encode_decode_step_body_(
   // runs physical layer L with a state of its own.
   const int n_vis = c.n_visits();
   for (int V = 0; V < n_vis; ++V) {
+    if (!enc.valid()) { return; }
     const int L = c.visit_layer(V);
     if (raw_stream) {
       // Finish the streamed layer before this one, then open this one if
@@ -8464,8 +8467,8 @@ MetalQwenModel::xhs_turn_(ComputeEncoder& enc, int Lx, int M, int aw,
   // the layer's buffer goes now; the host answers at most kXhsAhead turns
   // behind what it has encoded
   if (!metal_compute::CommandStream::commit_and_reopen(enc)) {
-    // not committed: nothing may wait for it (every wait passes), and the
-    // forward is redone
+    // Nothing may wait for this turn. A failed encoder also rules out
+    // replay, but the caller still needs to drain the previous buffers.
     r.lost = true;
     std::atomic_ref<std::uint32_t>(
         static_cast<std::uint32_t*>(_xhs_f.contents())
@@ -8532,7 +8535,7 @@ MetalQwenModel::xhs_serve_(XhsRun& r, std::size_t upto)
     x_resolve_(t.L, t.M, t.aw, reinterpret_cast<const std::int32_t*>(bw),
                na > 0 ? reinterpret_cast<const std::uint16_t*>(bw + np)
                       : nullptr,
-               reinterpret_cast<std::int32_t*>(bi), std::string());
+                reinterpret_cast<std::int32_t*>(bi));
     bi[np] = host_handshake::sum(bi, np, t.seq);
     word(host_handshake::kAnswered).store(t.seq, std::memory_order_release);
     ++r.served;
@@ -8622,13 +8625,12 @@ MetalQwenModel::xhs_rows_(ComputeEncoder& enc, const SharedBuffer& x,
 
 void
 MetalQwenModel::x_resolve_(int Lx, int M, int aw, const std::int32_t* ids,
-                           const std::uint16_t* pred, std::int32_t* slots,
-                           std::string why)
+                           const std::uint16_t* pred, std::int32_t* slots)
 {
   const Config& c = _cfg;
   const int E = c.n_experts, np = M * c.top_k;
   MoeExpertCache::Ahead ah;
-  if (why.empty() && pred != nullptr && aw > 0) {
+  if (pred != nullptr && aw > 0) {
     // Rank by logit (the softmax keeps the order): each row's first `aw`,
     // interleaved, each expert once.
     std::vector<float> v((std::size_t)E);
@@ -8663,8 +8665,8 @@ MetalQwenModel::x_resolve_(int Lx, int M, int aw, const std::int32_t* ids,
     }
     ah = {Lx + 1, _x_rank.data(), na};
   }
-  if (!why.empty() ||
-      !_xc->resolve(Lx, ids, np, M, slots, &why,
+  std::string why;
+  if (!_xc->resolve(Lx, ids, np, M, slots, &why,
                     ah.layer >= 0 ? &ah : nullptr)) {
     if (!_xc_failed) {
       _xc_failed = true;
@@ -8816,16 +8818,18 @@ MetalQwenModel::encode_moe_mlp_(
     if (_xhs_run != nullptr && M <= kXhsRows && _moe_prof == nullptr) {
       xhs_turn_(enc, Lx, M, awn, eid);
     } else {
-      std::string why;
+      // The router did not produce usable IDs on failure. Do not touch
+      // the slots or report an unrelated expert-cache read error.
+      if (!metal_compute::CommandStream::sync_and_reopen(enc)) {
+        if (enc.valid()) { enc.fail("could not synchronize the MoE router"); }
+        return;
+      }
       auto* ids = static_cast<std::int32_t*>(eid.contents());
-      const bool synced =
-          metal_compute::CommandStream::sync_and_reopen(enc, &why);
-      if (!synced && why.empty()) { why = "the encoder cannot sync"; }
       x_resolve_(Lx, M, awn, ids,
                  awn > 0 ? static_cast<const std::uint16_t*>(
                                _x_pred_logits.contents())
                          : nullptr,
-                 ids, synced ? std::string() : why);
+                 ids);
     }
   }
   // The matrix-core routes (the routed experts' NAX twins, the shared
@@ -9569,9 +9573,11 @@ MetalQwenModel::encode_batched_step_(
   xhs_rows_(enc, bs.x, N, false);
   body();
   if (!xhs_end_(r)) {
+    if (!metal_compute::CommandStream::sync_and_reopen(enc)) {
+      rings_off(false);
+      return;
+    }
     ++_xhs_redos;
-    std::string why;
-    (void)metal_compute::CommandStream::sync_and_reopen(enc, &why);
     xhs_rows_(enc, bs.x, N, true);
     _xhs_redo = true;
     body();
@@ -9666,6 +9672,7 @@ MetalQwenModel::encode_batched_step_body_(
   };
 
   for (int L = 0; L < c.n_layers; ++L) {
+    if (!enc.valid()) { return; }
     Layer& ly = _layers[L];
     rms(bs.x, 0, ly.in_ln, bs.hn, 0, N, H);
     if (_prism) { prism_rows_(enc, bs.hn, 0, bs.hn, 0, N, H); }
@@ -10109,7 +10116,7 @@ MetalQwenModel::decode_batched_embedding_hidden(
                          rope_pos_v,
                          shared_prefix_pages_(pgt, n_pages_v, N, pt_stride),
                          /*head=*/false);
-    if (post_hidden != nullptr) { (*post_hidden)(enc, bs.hn); }
+    if (enc.valid() && post_hidden != nullptr) { (*post_hidden)(enc, bs.hn); }
   }
   if (!work.finish()) { return nullptr; }
   return &bs.hn;
@@ -10237,6 +10244,7 @@ MetalQwenModel::bdecode_begin(std::span<const ContextId> cids,
   }
   bd.stream = _mc->make_command_stream();
   bd.ev = _mc->make_event();
+  if (!bd.stream.valid() || !bd.ev.valid()) { bd = BDecode{}; return false; }
   bd.active = true;
   return true;
 }
@@ -10274,8 +10282,8 @@ MetalQwenModel::bdecode_commit()
 
   const std::uint64_t s = bd.gpu_step;
   bd.stream.encode_wait(bd.ev, s);
-  {
-    ComputeEncoder enc = bd.stream.begin_compute();
+  QwenSubmission work(bd.stream);
+  if (auto& enc = work.enc; enc.valid()) {
     // In-stream batched embed gather: gen_ids row in_idx [N] -> bs.x [N,H].
     enc.set_function(_fn_embed);
     enc.set_buffer(0, bd.gen_ids,
@@ -10296,11 +10304,10 @@ MetalQwenModel::bdecode_commit()
         bd.sp.seed + 0x9e3779b9ull * (std::uint64_t)(s + 1));
     encode_sample_batched_(enc, bd.gen_ids, out_idx, N, bd.sp, step_seed);
   }
-  bd.stream.encode_signal(bd.ev, s + 1);
-  BDecode::InFlight f;
-  f.fence = bd.stream.commit();
+  auto& f = bd.ring.emplace_back();
+  f.fence = work.submit(&bd.ev, s + 1);
+  if (!f.fence.valid()) { bdecode_end(); return false; }
   f.idx = out_idx;
-  bd.ring.push_back(std::move(f));
   bd.gpu_step = s + 1;
   bd.committed = out_idx + 1;
   return true;
@@ -10313,7 +10320,10 @@ MetalQwenModel::bdecode_next(std::vector<std::int32_t>& out_tokens)
   if (bd.ring.empty()) { return false; }
   BDecode::InFlight f = std::move(bd.ring.front());
   bd.ring.pop_front();
-  f.fence.wait();
+  if (!f.fence.valid() || !f.fence.wait_ok()) {
+    bdecode_end();
+    return false;
+  }
   const int N = bd.n;
   out_tokens.resize((std::size_t)N);
   const auto* g = static_cast<const std::int32_t*>(bd.gen_ids.contents());
@@ -11468,7 +11478,7 @@ MetalQwenModel::decode_embedding_hidden(
                         0, /*return_hidden=*/true, &stream);
     // Fuse the caller's dispatches (MOSS heads) into the same command buffer,
     // reading _d_hn which the final norm above wrote (GPU-ordered).
-    if (post_hidden != nullptr && !(_rs && _rs->failed)) {
+    if (enc.valid() && post_hidden != nullptr && !(_rs && _rs->failed)) {
       (*post_hidden)(enc, _d_hn);
     }
   }
@@ -11512,7 +11522,7 @@ MetalQwenModel::encode_decode_prewritten(ComputeEncoder& enc, ContextId cid,
   // for this step (host memcpy or a GPU dispatch earlier in `enc`).
   encode_decode_step_(enc, cid, pos, rpos, page_off, n_pages, slot, _pgtab, 0,
                       /*return_hidden=*/true);
-  return &_d_hn;
+  return enc.valid() ? &_d_hn : nullptr;
 }
 
 metal_compute::SharedBuffer
@@ -14475,8 +14485,9 @@ MetalQwenModel::forward_argmax(std::int32_t token_id)
   const std::int32_t r = decode_step_fast(_cid, token_id);
   if (r != std::numeric_limits<std::int32_t>::min()) { return r; }
   std::vector<float> l = forward(token_id);
+  if (l.empty()) { return -1; }
   std::int32_t best = 0;
-  float bv = l.empty() ? 0.0f : l[0];
+  float bv = l[0];
   for (std::size_t i = 1; i < l.size(); ++i) {
     if (l[i] > bv) { bv = l[i]; best = (std::int32_t)i; }
   }
@@ -14539,7 +14550,25 @@ MetalQwenModel::decode_pipelined(
 
   metal_compute::CommandStream stream = _mc->make_command_stream();
   metal_compute::Event ev = _mc->make_event();
-  metal_compute::CommandStream::Fence last;
+  if (!stream.valid() || !ev.valid()) { return false; }
+  // Each explicit commit has its own completion status. Retire completed
+  // steps without stalling the encoder, and drain the tail on every exit
+  // (including an append failure part way through the chain).
+  struct PendingSteps {
+    std::deque<metal_compute::CommandStream::Fence> steps;
+    ~PendingSteps() {
+      for (auto& f : steps) { f.wait(); }
+    }
+    bool collect(bool all) {
+      while (!steps.empty()) {
+        auto& f = steps.front();
+        if (!all && !f.completed() && !f.errored()) { break; }
+        if (!f.wait_ok()) { return false; }
+        steps.pop_front();
+      }
+      return true;
+    }
+  } pending;
 
   for (int s = 0; s < n_steps; ++s) {
     ContextManager::AppendSlot slot = _ctx->append(cid, 1);
@@ -14554,8 +14583,10 @@ MetalQwenModel::decode_pipelined(
         (std::size_t)s * pt_stride * sizeof(std::int32_t);
 
     stream.encode_wait(ev, (std::uint64_t)s);
+    QwenSubmission work(stream);
     {
-      ComputeEncoder enc = stream.begin_compute();
+      auto& enc = work.enc;
+      if (!enc.valid()) { return false; }
       // Zero-copy embed: gather row gen_ids[s] -> _d_x in this command
       // buffer (no muxer command buffer + host memcpy).
       if (_kquant) {
@@ -14583,10 +14614,11 @@ MetalQwenModel::decode_pipelined(
                      (std::size_t)(s + 1) * sizeof(std::int32_t), bsp,
                      step_seed, sample_ws, seen_batch);
     }
-    stream.encode_signal(ev, (std::uint64_t)(s + 1));
-    last = stream.commit();
+    auto& fence = pending.steps.emplace_back();
+    fence = work.submit(&ev, (std::uint64_t)(s + 1));
+    if (!fence.valid() || !pending.collect(false)) { return false; }
   }
-  last.wait();
+  if (!pending.collect(true)) { return false; }
   out_ids.resize(n_steps);
   const auto* g = static_cast<const std::int32_t*>(gen_ids.contents());
   for (int s = 0; s < n_steps; ++s) { out_ids[s] = g[s + 1]; }
@@ -14830,6 +14862,7 @@ MetalQwenModel::pdecode_begin(ContextId cid, std::int32_t first_token,
 
   pd.stream = _mc->make_command_stream();
   pd.ev = _mc->make_event();
+  if (!pd.stream.valid() || !pd.ev.valid()) { _pdec.erase(cid.v); return false; }
 
   // Arm the GDN recurrent-state run-ahead ring for depth>1 (no-op on a dense
   // model with no GDN layers, or when depth==1). If the shadow alloc fails,
@@ -14850,6 +14883,13 @@ MetalQwenModel::pdecode_commit(ContextId cid)
   const int out_idx = pd.committed;
   if (out_idx >= pd.cap) { return false; }
 
+  // Both paths below have appended one KV row before submission. A
+  // rejected step isn't counted in pd.committed or the recurrent ring.
+  auto reject = [&] {
+    pdecode_end(cid);
+    _ctx->kv_rollback(cid, 1);
+    return false;
+  };
   if (_cfg.hc()) {
     // Hyper-connection model: one synchronous step (depth 1 -- the
     // previous step was drained, so its token is on the host), then the
@@ -14863,18 +14903,18 @@ MetalQwenModel::pdecode_commit(ContextId cid)
       return false;
     }
     const std::uint64_t s = pd.gpu_step;
-    {
-      ComputeEncoder enc = pd.stream.begin_compute();
+    QwenSubmission work(pd.stream);
+    if (auto& enc = work.enc; enc.valid()) {
       const std::uint32_t step_seed = (std::uint32_t)(
           pd.sp.seed + 0x9e3779b9ull * (std::uint64_t)(s + 1));
       encode_sample_(enc, _hc_logits, pd.gen_ids,
                      (std::size_t)out_idx * sizeof(std::int32_t), pd.sp,
                      step_seed, pd.sample_ws, pd.seen);
     }
-    PDecode::InFlight f;
-    f.fence = pd.stream.commit();
+    auto& f = pd.ring.emplace_back();
+    f.fence = work.submit();
+    if (!f.fence.valid()) { return reject(); }
     f.idx = out_idx;
-    pd.ring.push_back(std::move(f));
     pd.gpu_step = s + 1;
     pd.committed = out_idx + 1;
     return true;
@@ -14894,8 +14934,8 @@ MetalQwenModel::pdecode_commit(ContextId cid)
 
   const std::uint64_t s = pd.gpu_step;
   pd.stream.encode_wait(pd.ev, s);
-  {
-    ComputeEncoder enc = pd.stream.begin_compute();
+  QwenSubmission work(pd.stream);
+  if (auto& enc = work.enc; enc.valid()) {
     // In-stream embed gather of gen_ids[in_idx] -> _d_x.
     if (_kquant) {
       embed_q6k_(enc, pd.gen_ids, (std::size_t)in_idx, _d_x, 1);
@@ -14922,11 +14962,10 @@ MetalQwenModel::pdecode_commit(ContextId cid)
                    (std::size_t)out_idx * sizeof(std::int32_t), pd.sp,
                    step_seed, pd.sample_ws, pd.seen);
   }
-  pd.stream.encode_signal(pd.ev, s + 1);
-  PDecode::InFlight f;
-  f.fence = pd.stream.commit();
+  auto& f = pd.ring.emplace_back();
+  f.fence = work.submit(&pd.ev, s + 1);
+  if (!f.fence.valid()) { return reject(); }
   f.idx = out_idx;
-  pd.ring.push_back(std::move(f));
   pd.gpu_step = s + 1;
   pd.committed = out_idx + 1;
   // One GDN advance per committed forward: the slot this step WROTE becomes
@@ -14944,7 +14983,10 @@ MetalQwenModel::pdecode_next(ContextId cid)
   if (pd.ring.empty()) { return -1; }
   PDecode::InFlight f = std::move(pd.ring.front());
   pd.ring.pop_front();
-  f.fence.wait();
+  if (!f.fence.valid() || !f.fence.wait_ok()) {
+    pdecode_end(cid);
+    return -1;
+  }
   const std::int32_t tok =
       static_cast<const std::int32_t*>(pd.gen_ids.contents())[f.idx];
   pd.produced = f.idx + 1;
