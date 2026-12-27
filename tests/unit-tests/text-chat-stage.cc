@@ -429,6 +429,7 @@ private:
 class SilentUi final : public UiDelegateIntf {
 public:
   bool interrupt_on_first_piece = false;
+  string interrupted_piece;
   void error(const VpipeFormat&) override {}
   void warn(const VpipeFormat&) override {}
   void info(const VpipeFormat&) override {}
@@ -448,6 +449,7 @@ public:
         void write(std::string_view piece) override
         {
           if (!piece.empty() && ui->interrupt_on_first_piece) {
+            ui->interrupted_piece = piece;
             ui->interrupt_on_first_piece = false;
             ui->dispatch_interrupt();
           }
@@ -2293,6 +2295,7 @@ struct ChatOptions {
   int max_pages = 512;
   bool mtp = true;
   const char* draft = nullptr;
+  int draft_block = 2;
 };
 
 vector<FlexData>
@@ -2318,7 +2321,7 @@ run_chat_beats_(Session& sess, const char* path, vector<FlexData> beats,
     o.insert("mtp", FlexData::make_bool(options.mtp));
     if (options.draft) {
       o.insert("draft_model", FlexData::make_string(options.draft));
-      o.insert("draft_block_size", FlexData::make_int(2));
+      o.insert("draft_block_size", FlexData::make_int(options.draft_block));
     }
     o.insert("keep_loaded", FlexData::make_real(60.0));
     o.insert("disable_thinking", FlexData::make_bool(true));
@@ -2492,6 +2495,42 @@ TEST(text_chat_stage, metal_chat_only_parks_a_complete_turn) {
   run(n + 2, false);   // separator
   const auto exact = run(n + 3, true);
   EXPECT_TRUE(int_field_(exact, "ctx_pos") == n + 3);
+}
+
+// A four-row first verify cannot fit in three slots. Ordinary decode can
+// still commit the token already on screen and close the interrupted turn.
+TEST(text_chat_stage, metal_chat_declined_dflash_consumes_the_anchor_once) {
+  const char* path = std::getenv("VPIPE_DFLASH_TEST_TARGET");
+  const char* draft = std::getenv("VPIPE_DFLASH_TEST_DRAFT");
+  if (!path || !*path || !draft || !*draft) { return; }
+  const auto beat = conv_beat_(
+      {msg_("user", "Count from 1 up to 100.")}, "cut", "");
+  auto run = [&](int slots, int limit) {
+    Session sess;
+    auto ui = make_unique<SilentUi>();
+    auto* interrupt = ui.get();
+    ui->interrupt_on_first_piece = true;
+    sess.set_ui_delegate(std::move(ui));
+    const auto turn = run_conversation_turn_(
+        sess, path, beat, {.limit = limit, .page_tokens = slots,
+                           .max_pages = 1, .draft = draft, .draft_block = 4});
+    EXPECT_TRUE(field_(turn, "finish") == "interrupted");
+    EXPECT_TRUE(!interrupt->interrupted_piece.empty());
+    EXPECT_TRUE(field_(turn, "text") == interrupt->interrupted_piece);
+    EXPECT_TRUE(sess.drop_chat_context("cut").code == 0);
+    return turn;
+  };
+  const auto one = run(256, 1);
+  EXPECT_TRUE(int_field_(one, "rounds") == 1);
+  const int n = (int)int_field_(one, "prefilled");
+  ASSERT_TRUE(n > 0);
+  if (n <= 0) { return; }
+  const auto retry = run(n + 3, 8);
+  EXPECT_TRUE(int_field_(retry, "prefilled") == n);
+  EXPECT_TRUE(int_field_(retry, "rounds") <= 0);
+  EXPECT_TRUE(int_field_(retry, "decoded") == 0);
+  EXPECT_TRUE(int_field_(retry, "ctx_pos") == n + 3);
+  std::printf("[chat.fallback] %d prompt + one token + close and newline\n", n);
 }
 
 TEST(text_chat_stage, metal_chat_short_dflash_is_not_a_budget_hit) {

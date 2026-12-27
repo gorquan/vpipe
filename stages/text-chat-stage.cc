@@ -2234,17 +2234,22 @@ TextChatStage::process(RuntimeContext& ctx)
     // Speculative decode: a DFlash drafter when one is attached (it was
     // asked for by name), else the MTP head unless `mtp` opts out.
     const std::string drafter = _lm->spec_drafter();
-    const bool use_spec = next >= 0 && !is_stop(next) && !drafter.empty() &&
+    const bool decode = next >= 0 && !is_stop(next);
+    const bool use_spec = decode && !drafter.empty() &&
         (drafter != genai::spec_decode::kDrafterMtp || _mtp_enabled);
+    bool retry_sync = false;
     if (use_spec) {
+      const auto before = _chat_ctx.id();
+      const int start = _chat_ctx.seq_len();
       bool first_echo = true;
+      bool bad_echo = false;
       bool stopped = false;
       int  produced = 0;
       auto on_toks =
           [&](std::span<const int32_t> toks) -> bool {
             for (int32_t id : toks) {
               if (first_echo) {
-                if (id != next) { return false; }
+                if (id != next) { bad_echo = true; return false; }
                 first_echo = false;
                 continue;
               }
@@ -2268,10 +2273,21 @@ TextChatStage::process(RuntimeContext& ctx)
             produced, sres.rounds, (double)produced / (double)sres.rounds,
             sres.accepted, sres.drafted));
       }
-      // A failed verify may already have streamed a prefix. A successful
-      // short decode (e.g. the next block did not fit) is not a budget hit.
-      if (!ok || first_echo || produced != 1 + decode_calls ||
-          produced > _max_new_tokens) {
+      // False permits ordinary decode only from the untouched prefill.
+      // `next` is already on screen; the ordinary loop consumes it once.
+      // Even a callback containing only its echo rules out a retry.
+      if (!_chat_ctx.valid() || _chat_ctx.id().v != before.v || bad_echo) {
+        fail_turn("speculative decode");
+      } else if (!ok && first_echo && produced == 0 && !stopped &&
+                 sres.produced == 0 && !sres.hit_stop && sres.accepted == 0 &&
+                 start > 0 && _chat_ctx.seq_len() == start) {
+        if (ctx.stop_requested()) {
+          reason = StopReason::PipelineStopped;
+        } else {
+          retry_sync = true;
+        }
+      } else if (!ok || first_echo || produced != 1 + decode_calls ||
+                 produced > _max_new_tokens) {
         fail_turn("speculative decode");
       } else if (ctx.stop_requested()) {
         reason = StopReason::PipelineStopped;
@@ -2284,12 +2300,15 @@ TextChatStage::process(RuntimeContext& ctx)
       } else {
         fail_turn("short speculative decode");
       }
-    } else if (next >= 0 && !is_stop(next)) {
+    }
+    if ((decode && !use_spec) || retry_sync) {
       // A completed forward commits its INPUT to KV. Drain one for
       // every token delivered, including the last on a cutoff. Leave
       // only unseen inputs for pdecode_end to roll back. The synchronous
       // fallback has the same one-token lag.
-      pipeline_open = _lm->pdecode_begin(
+      // After a declined verify use the serial step with the live sampler
+      // and no additional run-ahead allocation.
+      pipeline_open = !retry_sync && _lm->pdecode_begin(
           _chat_ctx, next, prompt_ids, _sampler_params, _max_new_tokens);
       int pending = 0;
       if (pipeline_open && !ctx.stop_requested() &&
