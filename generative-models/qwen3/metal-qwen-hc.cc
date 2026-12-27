@@ -2757,6 +2757,7 @@ MetalQwenModel::prefill_hc_spliced(
   if (prime) { run.resid = &resid; }
   if (all_logits != nullptr) { all_logits->clear(); }
   const HcTaps taps = hc_taps_begin_(cid, n, piece);
+  if (taps.trows > 0 && taps.buf.empty()) { return {}; }
   HcPleAhead ple_ahead;
   run.ple_ahead = hc_ple_ahead_() ? &ple_ahead : nullptr;
   for (int i0 = 0; i0 < n; i0 += piece) {
@@ -5572,7 +5573,7 @@ MetalQwenModel::hc_taps_begin_(ContextId cid, int n, int piece)
     t.buf = _mc->make_shared_buffer(t.layers->size() *
                                     (std::size_t)std::min(piece, t.trows) *
                                     _cfg.hidden * 2);
-    if (t.buf.empty()) { t.trows = 0; }
+    if (t.buf.empty()) { return t; }
   }
   // A prefill at position 0 is a fresh context, whatever its id: ids are
   // recycled, and a recycled one must not see the last conversation.

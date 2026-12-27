@@ -298,6 +298,138 @@ load_fixture_(Session& sess, int bits, int gen, bool bf16_dflt = true)
 
 }  // namespace
 
+TEST(dflash, prefill_keeps_ingest_chunks_intact) {
+  using Draft = genai::MetalDFlashDrafter;
+  EXPECT_TRUE(Draft::prefill_piece_rows(513, 513, 512) == 256);
+  EXPECT_TRUE(Draft::prefill_piece_rows(942, 942, 512) == 512);
+  EXPECT_TRUE(Draft::prefill_piece_rows(942, 63, 512) == 471);
+  for (int limit : {512, 513, 1024, 8192}) {
+    for (int n : {513, 942, 1025, 1531, 8193, 32769}) {
+      for (int visible : {1, 63, 255, 256, 257, 767, 2047, n}) {
+        const int tail = std::min(n, visible);
+        for (int left = n; left > 0; ) {
+          const int m = Draft::prefill_piece_rows(left, tail, limit);
+          ASSERT_TRUE(m >= 128 && m <= limit && m <= left);
+          if (m <= 0) { return; }
+          left -= m;
+          if (left > 0 && left < tail) {
+            EXPECT_TRUE((tail - left) % 256 == 0);
+          }
+        }
+      }
+    }
+  }
+}
+
+// The target can still predict correctly with an empty draft cache. Check
+// the amount of work actually ingested as well as the verified tokens.
+TEST(metal_lm_smoke, dflash_prefill_pieces_keep_the_prompt_suffix) {
+  if (!std::getenv("VPIPE_DFLASH_TEST_TARGET") ||
+      !std::getenv("VPIPE_DFLASH_TEST_DRAFT")) { return; }
+  Session sess;
+  DFlashFixture fx = load_fixture_(sess, 8, 1024);
+  ASSERT_TRUE(fx.model != nullptr);
+  if (!fx.model || fx.model->config().hc()) { return; }
+  auto& m = *fx.model;
+  constexpr const char* key = "VPIPE_QWEN_PREFILL_CHUNK";
+  struct Restore {
+    const char* name;
+    bool set;
+    std::string value;
+    ~Restore() {
+      if (set) { ::setenv(name, value.c_str(), 1); }
+      else { ::unsetenv(name); }
+    }
+  };
+  const char* old = std::getenv(key);
+  Restore restore{key, old != nullptr, old ? old : ""};
+  const int n = 942;
+  std::vector<std::int32_t> ids(n);
+  for (int i = 0; i < n; ++i) { ids[i] = (i * 103 + 7) % 251; }
+  std::uint64_t work = 0;
+  std::vector<std::int32_t> reference;
+  for (int limit : {0, 512}) {
+    ::setenv(key, std::to_string(limit).c_str(), 1);
+    const auto cid = m.context_manager()->branch(m.root_context());
+    ASSERT_TRUE(cid.valid());
+    ASSERT_TRUE(!m.prefill(cid, {11, 22, 33}).empty());
+    auto* draft = m.dflash_mut();
+    draft->take_flops();
+    std::vector<int> progress;
+    m.set_prefill_progress([&](int done, int total) {
+      EXPECT_TRUE(total == n);
+      progress.push_back(done);
+    });
+    const auto logits = m.prefill(cid, ids);
+    m.set_prefill_progress({});
+    ASSERT_TRUE(!logits.empty());
+    if (logits.empty()) { return; }
+    EXPECT_TRUE(m.context_manager()->seq_len_of(cid) == n + 3);
+    const auto ingest = draft->take_flops();
+    const auto first = std::max_element(logits.begin(), logits.end()) -
+                       logits.begin();
+    std::vector<std::int32_t> out;
+    ASSERT_TRUE(m.dflash_decode(cid, (int)first, 12, out, {}, 4));
+    EXPECT_TRUE(out.size() == 12);
+    if (limit == 0) {
+      EXPECT_TRUE(progress.empty());
+      work = ingest;
+      reference = out;
+    } else {
+      EXPECT_TRUE(progress.size() >= 2);
+      int previous = 0;
+      for (int done : progress) {
+        EXPECT_TRUE(done > previous && done - previous <= limit);
+        previous = done;
+      }
+      EXPECT_TRUE(previous == n);
+      EXPECT_TRUE(work > 0 && work == ingest);
+      EXPECT_TRUE(out == reference);
+    }
+    std::printf("[dflash prefill] limit %d, pieces %zu, ingest %llu, "
+                "%zu tokens\n", limit, progress.size(),
+                (unsigned long long)ingest, out.size());
+    m.context_manager()->release(cid);
+  }
+
+  // A spliced chat has three position axes. A piece that accidentally
+  // reuses the first rows of the tables rotates its keys at the wrong
+  // positions. Exercise an unaligned last piece as well.
+  ids.pop_back();
+  const int rows = (int)ids.size();
+  std::vector<std::int32_t> pos(3 * rows);
+  for (int i = 0; i < rows; ++i) {
+    pos[i] = i / 4;
+    pos[rows + i] = i / 4 + i % 2;
+    pos[2 * rows + i] = i / 4 + (i % 4) / 2;
+  }
+  int first_id = -1;
+  for (int limit : {0, 512}) {
+    ::setenv(key, std::to_string(limit).c_str(), 1);
+    const auto cid = m.context_manager()->branch(m.root_context());
+    ASSERT_TRUE(cid.valid());
+    std::vector<int> progress;
+    m.set_prefill_progress([&](int done, int total) {
+      EXPECT_TRUE(total == rows);
+      progress.push_back(done);
+    });
+    const auto logits = m.prefill_multimodal_buf(
+        cid, m.embed_text_buf(ids), pos, rows);
+    m.set_prefill_progress({});
+    ASSERT_TRUE(!logits.empty());
+    if (logits.empty()) { return; }
+    EXPECT_TRUE(m.context_manager()->seq_len_of(cid) == rows);
+    const int pick = (int)(std::max_element(logits.begin(), logits.end()) -
+                           logits.begin());
+    if (limit == 0) { first_id = pick; }
+    else {
+      EXPECT_TRUE((progress == std::vector<int>{471, rows}));
+      EXPECT_TRUE(first_id == pick);
+    }
+    m.context_manager()->release(cid);
+  }
+}
+
 // The drafter against z-lab/dflash's model.py on the golden's synthetic
 // context: final hidden, the head's top-16 candidates, and the drafts
 // (DFlash 2's selector path / DFlash's argmax), for two blocks -- the

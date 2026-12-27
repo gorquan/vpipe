@@ -984,9 +984,8 @@ public:
   const metal_compute::SharedBuffer*
   encode_decode_prewritten(metal_compute::ComputeEncoder& enc, ContextId cid,
                            int rope_pos = -1);
-  // Prefill the prompt by looping forward() over the ids (v1 has no
-  // batched GEMM path yet); returns the [vocab] logits at the last
-  // position. Empty on failure.
+  // Prefill in balanced pieces (one forward for an MTP prefix seed).
+  // Returns the last position's [vocab] logits, empty on failure.
   std::vector<float> prefill(ContextId cid,
                              const std::vector<std::int32_t>& ids);
   // Every row's logits ([n * vocab]) of a prefill: teacher forcing and
@@ -1492,7 +1491,9 @@ private:
   // not the prompt. The last piece's logits.
   std::vector<float> forward_pieces_(ContextId cid,
                                      const metal_compute::SharedBuffer& x,
-                                     int n);
+                                     int n,
+                                     const metal_compute::SharedBuffer* cos = nullptr,
+                                     const metal_compute::SharedBuffer* sin = nullptr);
   static int prefill_piece_();
   // A hyper-connection prefill of n rows: its pieces' rows (balanced, at
   // most hc_piece_rows).
@@ -1511,7 +1512,7 @@ private:
       metal_compute::SharedBuffer* hidden_out = nullptr,
       metal_compute::SharedBuffer* allhidden_out = nullptr,
       const std::vector<int>* tap_layers = nullptr,
-      metal_compute::SharedBuffer* taps_out = nullptr,
+      const metal_compute::SharedBuffer* taps_out = nullptr,
       int key_valid_len = 0, int stop_after_layer = -1,
       const DeepstackInject* deepstack = nullptr,
       PrefillWindow* win = nullptr, int tap_row0 = 0);
@@ -3562,7 +3563,7 @@ private:
                          int n_steps, std::vector<std::int32_t>& out_ids,
                          const MtpDecodeCtl& ctl, int block,
                          SpecStats* stats);
-  // A hyper-connection prefill's DFlash taps, piece by piece: the rows the
+  // A text or hyper-connection prefill's DFlash taps: the rows the
   // drafter's widest window sees (the last dflash_tap_rows_(n) of n), each
   // piece's share tapped as it runs (hc_taps_piece_ sets `run`) and fed to
   // the drafter at its positions after it (hc_taps_ingest_).

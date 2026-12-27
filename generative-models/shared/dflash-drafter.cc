@@ -1324,6 +1324,28 @@ MetalDFlashDrafter::debug_layers() const noexcept
 // Context ingest
 // ---------------------------------------------------------------------
 
+int
+MetalDFlashDrafter::prefill_piece_rows(int remaining, int visible, int limit)
+{
+  if (remaining <= limit) { return remaining; }
+  const int pieces = 1 + (remaining - 1) / limit;
+  const int want = 1 + (remaining - 1) / pieces;
+  const int start = remaining - visible;
+  if (want <= start) { return want; }
+  // encode_ingest walks the visible suffix in 256-row chunks. Cutting
+  // one in two can send a few rows through a GEMV instead of the GEMM.
+  // Take the nearest boundary that fits, keeping both sides >= 128 rows.
+  constexpr int chunk = Impl::kIngestChunk;
+  const int before = want - (want - start) % chunk;
+  const int after = before + chunk;
+  if (before < chunk / 2 ||
+      (after <= limit && remaining - after >= chunk / 2 &&
+       after - want < want - before)) {
+    return after;
+  }
+  return before;
+}
+
 void
 MetalDFlashDrafter::encode_ingest(ComputeEncoder& enc,
                                   const SharedBuffer& taps, int tap_rows,

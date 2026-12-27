@@ -169,6 +169,10 @@ public:
   // Forget every cached context position.
   void reset();
 
+  // Next target prefill piece, given rows still to run, the visible
+  // suffix of the entire append, and the Qwen piece ceiling (>= 512).
+  static int prefill_piece_rows(int remaining, int visible, int limit);
+
   // Project `rows` context positions into every layer's cache. `taps`
   // holds the target's layer outputs LAYER-MAJOR: [n_taps][tap_rows][H]
   // in the TARGET's dtype (what its tap capture writes); rows

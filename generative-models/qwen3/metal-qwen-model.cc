@@ -10422,6 +10422,7 @@ MetalQwenModel::prefill(ContextId cid, const std::vector<std::int32_t>& ids)
     if (prime) { run.resid = &resid; }
     const int piece = hc_piece_(n);
     const HcTaps taps = hc_taps_begin_(cid, n, piece);
+    if (taps.trows > 0 && taps.buf.empty()) { return {}; }
     // Each piece's n-gram rows read under the one before it
     // (VPIPE_QWEN_PLE_AHEAD=0: each at its own forward, an A/B).
     HcPleAhead ple_ahead;
@@ -10449,58 +10450,42 @@ MetalQwenModel::prefill(ContextId cid, const std::vector<std::int32_t>& ids)
     return r;
   }
   if (n == 1) { return forward(cid, ids[0]); }   // decode path handles n=1
-  SharedBuffer emb =
-      _muxer->fetch_text(std::span<const std::int32_t>(ids.data(), ids.size()));
-  if (emb.empty()) { return {}; }
-  SharedBuffer x = _mc->make_shared_buffer((std::size_t)n * _cfg.hidden * 2);
-  std::memcpy(x.contents(), emb.contents(), (std::size_t)n * _cfg.hidden * 2);
   // MTP prefix seed (opt-in: set_mtp_prefix_seed; VPIPE_MTP_NO_SEED hard-off):
   // ask forward_chunk_ for the per-position post-norm hiddens and remember the
   // prefix ids so mtp_decode can populate the drafter's KV with the prompt.
   static const bool seed_off = std::getenv("VPIPE_MTP_NO_SEED") != nullptr;
   const bool seed = _mtp.ok && _mtp_seed_enabled && !seed_off;
   SharedBuffer allh;
-  // DFlash drafter attached: tap its layers over the rows its window can
-  // see and feed them to its context cache, so the first draft of the
-  // decode that follows already conditions on the prompt.
-  const bool dtap = _dflash != nullptr;
-  const int pos0 = dtap ? _ctx->seq_len_of(cid) : 0;
-  const int trows = dtap ? dflash_tap_rows_(n) : 0;
-  std::vector<int> tl;
-  SharedBuffer taps;
-  if (dtap && trows > 0) {
-    tl = _dflash->config().target_layer_ids;
-    taps = _mc->make_shared_buffer(tl.size() * (std::size_t)trows *
-                                   _cfg.hidden * 2);
+  // Only the seed needs every hidden at once. Balance before gathering
+  // embeddings: fetch_text returns a fresh buffer the forward can update
+  // in place. The same tap window as the HC path spans all pieces, so a
+  // sliding drafter only ingests the visible suffix of the *whole* turn.
+  const int limit = seed ? n : std::min(n, prefill_piece_());
+  const int pieces = 1 + (n - 1) / limit;
+  const int piece = 1 + (n - 1) / pieces;
+  const HcTaps taps = hc_taps_begin_(cid, n, limit);
+  if (taps.trows > 0 && taps.buf.empty()) { return {}; }
+  HcRun run;
+  std::vector<float> r;
+  for (int i = 0; i < n; ) {
+    const int m = taps.trows > 0
+        ? MetalDFlashDrafter::prefill_piece_rows(n - i, taps.trows, limit)
+        : std::min(piece, n - i);
+    SharedBuffer x = _muxer->fetch_text({ids.data() + i, (std::size_t)m});
+    if (x.empty()) { return {}; }
+    hc_taps_piece_(taps, i, m, run);
+    r = forward_chunk_(cid, x, m, nullptr, nullptr, false, nullptr, false,
+                       nullptr, seed ? &allh : nullptr, run.tap_layers,
+                       run.taps, 0, -1, nullptr, nullptr, run.tap_row0);
+    if (r.empty() || !hc_taps_ingest_(taps, i, m, run)) { return {}; }
+    i += m;
+    if (pieces > 1 && _prefill_progress) { _prefill_progress(i, n); }
   }
-  const bool tapping = !taps.empty();
-  // A long prompt goes in pieces -- unless the MTP seed or the DFlash taps
-  // need the whole of it in one forward.
-  if (!seed && !tapping && n > prefill_piece_()) {
-    return forward_pieces_(cid, x, n);
-  }
-  std::vector<float> r =
-      forward_chunk_(cid, x, n, nullptr, nullptr, false, nullptr, false,
-                     nullptr, seed ? &allh : nullptr,
-                     tapping ? &tl : nullptr, tapping ? &taps : nullptr, 0,
-                     -1, nullptr, nullptr, tapping ? n - trows : 0);
   if (seed && !allh.empty()) {
     _mtp_prefix_h = std::move(allh);
     _mtp_prefix_ids = ids;
     _mtp_prefix_len = n;
     _mtp_prefix_valid = true;
-  }
-  if (tapping && !r.empty()) {
-    // A prefill at position 0 is a fresh context, whatever its id: ids are
-    // recycled, and a recycled one must not see the last conversation.
-    if (pos0 == 0) { _dflash_cid = {}; }
-    dflash_bind_ctx_(cid);
-    metal_compute::CommandStream st = _mc->make_command_stream();
-    {
-      ComputeEncoder enc = st.begin_compute();
-      _dflash->encode_ingest(enc, taps, trows, 0, trows, pos0 + n - trows);
-    }
-    st.commit().wait();
   }
   return r;
 }
@@ -10520,6 +10505,7 @@ MetalQwenModel::prefill_multimodal(ContextId cid,
     _Float16 h = (_Float16)f; std::uint16_t b; std::memcpy(&b, &h, 2); return b;
   };
   SharedBuffer x = _mc->make_shared_buffer((std::size_t)n * H * 2);
+  if (x.empty()) { return {}; }
   auto* xp = static_cast<std::uint16_t*>(x.contents());
   for (std::size_t i = 0; i < (std::size_t)n * H; ++i) {
     xp[i] = store_elt(embeddings[i]);
@@ -10536,6 +10522,7 @@ MetalQwenModel::prefill_multimodal_buf(
   dflash_untapped_(cid);
   const int H = _cfg.hidden;
   if (n <= 0 || x.byte_size() < (std::size_t)n * H * 2) { return {}; }
+  if (position_ids.size() < (std::size_t)n * 3) { return {}; }
   if (_cfg.hc() && !hc_refuse_embeddings_()) { return {}; }
   const bool bf16 = _cfg.use_bf16;
   auto store_elt = [&](float f) -> std::uint16_t {
@@ -10548,6 +10535,7 @@ MetalQwenModel::prefill_multimodal_buf(
   const auto* invf = static_cast<const float*>(_inv_freq.contents());
   SharedBuffer cosb = _mc->make_shared_buffer((std::size_t)n * rd * 2);
   SharedBuffer sinb = _mc->make_shared_buffer((std::size_t)n * rd * 2);
+  if (cosb.empty() || sinb.empty()) { return {}; }
   auto* cp = static_cast<std::uint16_t*>(cosb.contents());
   auto* sp = static_cast<std::uint16_t*>(sinb.contents());
   for (int t = 0; t < n; ++t) {
@@ -10562,6 +10550,12 @@ MetalQwenModel::prefill_multimodal_buf(
       sp[(std::size_t)t * rd + d] = ss;
       sp[(std::size_t)t * rd + half + d] = ss;
     }
+  }
+  // Chat splices are already embedded. Keep their absolute 3-axis
+  // positions and the existing untapped draft policy. DeepStack callers
+  // use image offsets relative to the entire input.
+  if (!deepstack && n > prefill_piece_()) {
+    return forward_pieces_(cid, x, n, &cosb, &sinb);
   }
   return forward_chunk_(cid, x, n, &cosb, &sinb);
 }
@@ -10660,22 +10654,31 @@ MetalQwenModel::prefill_piece_()
 }
 
 std::vector<float>
-MetalQwenModel::forward_pieces_(ContextId cid, const SharedBuffer& x, int n)
+MetalQwenModel::forward_pieces_(ContextId cid, const SharedBuffer& x, int n,
+                                const SharedBuffer* cos, const SharedBuffer* sin)
 {
   // Balanced pieces, so the last is never a sliver (a 1-row piece would
   // be a decode step's shape).
-  const int pieces = (n + prefill_piece_() - 1) / prefill_piece_();
-  const int size = (n + pieces - 1) / pieces;
+  const int pieces = 1 + (n - 1) / prefill_piece_();
+  const int size = 1 + (n - 1) / pieces;
   const std::size_t rowb = (std::size_t)_cfg.hidden * 2;
   std::vector<float> r;
   for (int r0 = 0; r0 < n; r0 += size) {
     const int m = std::min(size, n - r0);
     SharedBuffer part = _mc->make_shared_buffer((std::size_t)m * rowb);
+    if (part.empty()) { return {}; }
     std::memcpy(part.contents(),
                 static_cast<const std::uint8_t*>(x.contents())
                     + (std::size_t)r0 * rowb,
                 (std::size_t)m * rowb);
-    r = forward_chunk_(cid, part, m, nullptr, nullptr);
+    SharedBuffer cp, sp;
+    if (cos && sin) {
+      const std::size_t rb = (std::size_t)_cfg.rotary_dim * 2;
+      cp = cos->subview(r0 * rb, m * rb);
+      sp = sin->subview(r0 * rb, m * rb);
+      if (cp.empty() || sp.empty()) { return {}; }
+    }
+    r = forward_chunk_(cid, part, m, cos ? &cp : nullptr, sin ? &sp : nullptr);
     if (r.empty()) { return r; }
     if (_prefill_progress) { _prefill_progress(r0 + m, n); }
   }
@@ -11499,7 +11502,7 @@ MetalQwenModel::forward_chunk_(ContextId cid, const SharedBuffer& x, int n,
                                bool return_hidden, SharedBuffer* hidden_out,
                                SharedBuffer* allhidden_out,
                                const std::vector<int>* tap_layers,
-                               SharedBuffer* taps_out, int key_valid_len,
+                               const SharedBuffer* taps_out, int key_valid_len,
                                int stop_after_layer,
                                const DeepstackInject* deepstack,
                                PrefillWindow* win, int tap_row0)
@@ -12725,11 +12728,12 @@ MetalQwenModel::forward_chunk_(ContextId cid, const SharedBuffer& x, int n,
     }
   }
   const auto t_enc = std::chrono::steady_clock::now();
-  stream.commit().wait();
+  const bool completed = stream.commit().wait_ok();
   // The last streamed layer, now that the GPU has consumed it. Held until
   // here rather than freed at the loop's end because the final norm +
   // lm_head were encoded into the same command buffer.
   if (streamed_live >= 0) { free_layer_(streamed_live); }
+  if (!completed) { return {}; }
   if (kLayerDump != nullptr) {
     const std::string pre = kLayerDump;
     auto wr = [&](const std::string& nm, const SharedBuffer& b, int cnt) {
