@@ -110,22 +110,14 @@ public:
     // Memory model: the per-layer K/V pool tensors are NOT sized to
     // max_pages at construction. Instead the pool starts at one page
     // (so a freshly-loaded model holds the smallest possible K/V
-    // working set) and grows one page at a time, staying one page
-    // ahead of the highest page-id ever claimed. Growth runs once
-    // per claimed page (i.e. once per page_tokens decode steps) and
-    // copies the existing pool data into the larger tensor via
-    // slice_update; the amortised cost is negligible compared to a
-    // forward pass. max_pages is the hard cap on the leading dim.
+    // working set). Metal grows geometrically on append; a large
+    // prefill or a saved context can grow the pool in one step.
+    // max_pages remains the hard cap on the leading dimension.
     std::uint32_t max_pages   = 4096;
 
-    // K/V cache dimensions. When n_layers > 0 the manager
-    // allocates per-layer K and V page pools (each shape
-    // [max_pages, n_kv_heads, page_tokens, head_dim]) at
-    // construction and supports write_kv / gather_kv. When
-    // n_layers == 0 (the default for v1 bookkeeping-only tests)
-    // no pool is allocated; write_kv/gather_kv are no-ops and
-    // branch() skips the partial-tail data copy (only the
-    // bookkeeping fires).
+    // Each owning layer has a K pool and a V pool of shape
+    // [capacity, n_kv_heads, page_tokens, head_dim]. With n_layers
+    // == 0 only the page bookkeeping runs.
     int                n_layers   = 0;
     int                n_kv_heads = 0;
     int                head_dim   = 0;
@@ -312,6 +304,12 @@ public:
     bool valid() const noexcept { return page_id.valid() && n_tokens > 0; }
   };
 
+  // Host-only: back the pages a sequence of appends will need without
+  // claiming them or changing the length. Call between forwards: this
+  // can move the pools, and other writers can still take the free pages.
+  __attribute__((visibility("hidden"))) bool
+  reserve_append(ContextId id, int n_tokens);
+
   // Append `n_tokens` to `id`. The call writes within ONE page; if
   // the current tail page can hold at most C more tokens (where
   // C = page_tokens when seq_len is page-aligned, else page_tokens
@@ -379,10 +377,9 @@ public:
 
   // Bytes of KV / recurrent state this manager is holding RIGHT NOW.
   //
-  // Everything the per-layer paged pools have grown to -- they start at
-  // one page and double on demand, so this is far below what max_pages
-  // implies -- plus every live context's contiguous K/V and its GDN
-  // conv/SSM state, run-ahead shadows included.
+  // Everything the per-layer paged pools have grown to, plus every live
+  // context's contiguous K/V and its GDN conv/SSM state, run-ahead
+  // shadows included.
   //
   // Deliberately what is HELD, not the cap. A pool reported at
   // max_pages * page_tokens would be orders of magnitude above the truth
@@ -411,7 +408,7 @@ public:
   // Borrowed per-layer K/V pool buffers
   // [n_alloc_pages, n_kv_heads, page_tokens, head_dim] f16. nullptr if
   // the layer is out of range or linear (no paged K/V). The pointer is
-  // stable only until the next append that grows the pool, so re-fetch
+  // stable only until the next operation that grows the pool, so re-fetch
   // each forward pass.
   const metal_compute::SharedBuffer* kpool(int layer) const;
   const metal_compute::SharedBuffer* vpool(int layer) const;

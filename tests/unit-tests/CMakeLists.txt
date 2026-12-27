@@ -124,6 +124,7 @@ if(APPLE AND VPIPE_BUILD_APPLE_SILICON)
         coreml-cpp.cc
         coreml-inference-stage.cc
         coreml-model-manager.cc
+        context-manager.cc
         ane-boundary.cc
         ane-module.cc
         ane-emitter.cc

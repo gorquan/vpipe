@@ -10401,6 +10401,9 @@ MetalQwenModel::prefill(ContextId cid, const std::vector<std::int32_t>& ids)
 {
   const int n = (int)ids.size();
   if (n <= 0) { return {}; }
+  // All pieces append to the same context. Grow once before the first
+  // one, while no command buffer is borrowing the old pools.
+  if (n > 1 && !_ctx->reserve_append(cid, n)) { return {}; }
   if (_cfg.hc()) {
     // In pieces (hc_piece_): a piece's activations scale with its rows
     // (the PLE and hyper-connection buffers are hc_count * hidden wide),
@@ -10537,6 +10540,7 @@ MetalQwenModel::prefill_multimodal_buf(
   const int H = _cfg.hidden;
   if (n <= 0 || x.byte_size() < (std::size_t)n * H * 2) { return {}; }
   if (_cfg.hc() && !hc_refuse_embeddings_()) { return {}; }
+  if (!_ctx->reserve_append(cid, n)) { return {}; }
   const bool bf16 = _cfg.use_bf16;
   auto store_elt = [&](float f) -> std::uint16_t {
     if (bf16) { return f32_to_bf16_(f); }
@@ -10593,6 +10597,7 @@ MetalQwenModel::prefill_embeddings_buf(ContextId cid, SharedBuffer&& x, int n)
   const int H = _cfg.hidden;
   if (n <= 0 || x.byte_size() < (std::size_t)n * H * 2) { return {}; }
   if (_cfg.hc() && !hc_refuse_embeddings_()) { return {}; }
+  if (!_ctx->reserve_append(cid, n)) { return {}; }
   // Plain 1-D RoPE over sequential positions (nullptr mrope tables).
   if (n > prefill_piece_()) { return forward_pieces_(cid, x, n); }
   return forward_chunk_(cid, x, n, nullptr, nullptr);

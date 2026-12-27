@@ -2739,6 +2739,7 @@ MetalQwenModel::prefill_hc_spliced(
       (!position_ids.empty() && position_ids.size() < (std::size_t)3 * n)) {
     return {};
   }
+  if (!_ctx->reserve_append(cid, n)) { return {}; }
   const bool mrope = !position_ids.empty();
   const bool bf16 = c.use_bf16;
   auto store = [&](float f) -> std::uint16_t { return f32_elt_(f, bf16); };
