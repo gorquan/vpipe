@@ -14,6 +14,125 @@
 #include <sys/resource.h>
 #include <unistd.h>
 
+TEST(metal_lm_smoke, picture_positions_keep_adjacent_grids_and_audio_distinct) {
+  using Ref = genai::TokenRef;
+  std::vector<Ref> refs(10);
+  for (int i = 1; i < 8; ++i) { refs[i].kind = Ref::Kind::ImageTokens; }
+  refs[8].kind = Ref::Kind::AudioTokens;
+  const std::pair<int, int> grids[] = {{2, 2}, {1, 3}};
+  std::vector<std::int32_t> t, h, w;
+  int next = -1;
+  EXPECT_TRUE(genai::build_mrope_position_ids(refs, grids, &t, &h, &w, &next));
+  EXPECT_TRUE(t == std::vector<std::int32_t>({0, 1, 1, 1, 1, 3, 3, 3, 6, 7}));
+  EXPECT_TRUE(h == std::vector<std::int32_t>({0, 1, 1, 2, 2, 3, 3, 3, 6, 7}));
+  EXPECT_TRUE(w == std::vector<std::int32_t>({0, 1, 2, 1, 2, 3, 4, 5, 6, 7}));
+  EXPECT_TRUE(next == 8);
+}
+
+TEST(metal_lm_smoke, picture_positions_reject_interrupted_grids) {
+  using Ref = genai::TokenRef;
+  std::vector<Ref> refs(6);
+  for (auto& r : refs) { r.kind = Ref::Kind::ImageTokens; }
+  refs[1].kind = Ref::Kind::Text;
+  std::vector<std::int32_t> t, h, w;
+  auto accept = [&](int rows, int cols) {
+    const std::pair<int, int> grid[] = {{rows, cols}};
+    return genai::build_mrope_position_ids(refs, grid, &t, &h, &w, nullptr);
+  };
+  // An incomplete first grid followed by a complete one must not pass
+  // as a single image.
+  EXPECT_FALSE(accept(2, 2));
+  refs[1].kind = Ref::Kind::ImageTokens;
+  EXPECT_FALSE(accept(2, 2));
+  EXPECT_FALSE(accept(0, 3));
+  EXPECT_FALSE(accept(3, 3));
+  EXPECT_TRUE(accept(2, 3));
+}
+
+// Inspect the two coordinates saved by VPCTX. A constant-output model
+// would hide a lost position in a test comparing just the next token.
+TEST(metal_lm_smoke, picture_positions_continue_and_roll_back_with_kv) {
+  const char* path = std::getenv("VPIPE_QWEN35_TEST_MODEL_PATH");
+  if (!path || !*path) { return; }
+  Session sess;
+  genai::LoadSpec spec;
+  spec.hf_dir = path;
+  spec.compute_dtype = "f16";
+  spec.page_tokens = 256;
+  spec.max_pages = 16;
+  ::setenv("VPIPE_LLM_BACKEND", "metal", 1);
+  auto lm = sess.generative_model_manager()->load(spec);
+  ::unsetenv("VPIPE_LLM_BACKEND");
+  ASSERT_TRUE(lm && lm->valid());
+  if (!lm || !lm->valid()) { return; }
+  auto ctx = lm->make_context();
+  const std::int32_t text[] = {10, 20, 30};
+  ASSERT_TRUE(lm->prefill(ctx, text) >= 0);
+  std::vector<float> pixels(6 * lm->config().hidden, 0.125f);
+  std::vector<genai::TokenRef> refs(7);
+  for (int i = 0; i < 6; ++i) {
+    refs[i].kind = genai::TokenRef::Kind::ImageTokens;
+    refs[i].embeddings_host = &pixels;
+    refs[i].image_token_offset = i;
+  }
+  refs.back().text_id = 10;
+  const std::pair<int, int> grid[] = {{2, 3}};
+  const auto file = std::filesystem::temp_directory_path()
+      / ("vpipe-picture-" + std::to_string(::getpid()) + ".vctx");
+  auto check = [&](int slots, int next) {
+    const bool saved = lm->save_context(ctx, file.string(), "");
+    ASSERT_TRUE(saved);
+    if (!saved) { return; }
+    std::ifstream in(file, std::ios::binary);
+    in.seekg(8);  // VPCTX magic, then a length-prefixed model fingerprint
+    std::uint32_t bytes = 0;
+    in.read(reinterpret_cast<char*>(&bytes), sizeof bytes);
+    in.seekg(bytes, std::ios::cur);
+    std::int32_t where[2] = {};
+    in.read(reinterpret_cast<char*>(where), sizeof where);
+    EXPECT_TRUE(in.good() && ctx.seq_len() == slots && where[0] == slots);
+    EXPECT_TRUE(where[1] == next);
+    std::printf("[picture] saved slots=%d rotary=%d\n", where[0], where[1]);
+  };
+  ASSERT_TRUE(lm->prefill_multimodal_metal(ctx, refs, grid) >= 0);
+  check(10, 7);
+  ctx = lm->load_context(file.string(), nullptr);
+  ASSERT_TRUE(ctx.valid());
+  if (!ctx.valid()) { return; }
+  const std::vector<std::int32_t> suffix(513, 30);
+  ASSERT_TRUE(lm->prefill(ctx, suffix) >= 0);
+  // A one-token text prefill should be the same forward as a forced
+  // decode on a copy of this context, including the rotary offset.
+  {
+    const bool saved = lm->save_context(ctx, file.string(), "");
+    ASSERT_TRUE(saved);
+    if (!saved) { return; }
+    auto copy = lm->load_context(file.string(), nullptr);
+    ASSERT_TRUE(copy.valid());
+    if (!copy.valid()) { return; }
+    const auto predicted = lm->next_token(copy, text[0]);
+    const auto scores = lm->last_logits_host();
+    EXPECT_TRUE(predicted >= 0 && !scores.empty());
+    EXPECT_TRUE(lm->prefill(ctx, std::span(text, 1)) == predicted);
+    EXPECT_TRUE(lm->last_logits_host() == scores);
+  }
+  check(524, 521);
+  const auto first = lm->prefill_multimodal_metal(ctx, refs, grid);
+  ASSERT_TRUE(first >= 0);
+  check(531, 525);
+  const bool started = first >= 0 && lm->pdecode_begin(ctx, first, text, {}, 4);
+  EXPECT_TRUE(started);
+  if (started) {
+    if (lm->pdecode_supports_runahead()) {
+      EXPECT_TRUE(lm->pdecode_commit(ctx));
+      EXPECT_TRUE(ctx.seq_len() == 532);
+    }
+    lm->pdecode_end(ctx);
+    check(531, 525);
+  }
+  std::filesystem::remove(file);
+}
+
 // Metal image-VQA smoke: load a Qwen3-VL model on the metal backend,
 // encode a synthetic RGB image with the metal vision tower, splice
 // text + image tokens via prefill_multimodal_metal (3-axis mROPE), and
