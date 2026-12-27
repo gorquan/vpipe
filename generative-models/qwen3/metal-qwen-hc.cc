@@ -44,6 +44,7 @@
 #include "generative-models/shared/stream-sizing.h"
 
 #include "generative-models/llama3/metal-llama-weights.h"
+#include "generative-models/lm-run-memory.h"
 #include "generative-models/model-loader.h"
 #include "generative-models/moe-expert-cache.h"
 #include "generative-models/safetensors-ranges.h"
@@ -1180,7 +1181,8 @@ std::size_t
 MetalQwenModel::run_bytes(const Config& c, std::int64_t kv_tokens,
                           int contexts, bool one_pass, bool plain_mlp,
                           bool matrix_cores, std::int64_t prompt_rows,
-                          bool dense, bool i8, int i8_tier)
+                          bool dense, bool i8, int i8_tier,
+                          const LmRunShape* chat)
 {
   const std::size_t ctxs = (std::size_t)std::max(contexts, 1);
   // a context's recurrent state: every linear layer's conv tail (f16) and
@@ -1191,29 +1193,60 @@ MetalQwenModel::run_bytes(const Config& c, std::int64_t kv_tokens,
   for (int V = 0; V < nv; ++V) { full += c.layer_is_full(c.visit_layer(V)); }
   const std::size_t linear = (std::size_t)(nv - full);
   const std::size_t Cd = c.gdn_conv_dim;
-  const std::size_t state =
-      linear * ((std::size_t)std::max(c.gdn_conv_kernel - 1, 0) * Cd * 2 +
-                (std::size_t)c.gdn_v_heads * c.gdn_v_dim * c.gdn_k_dim * 4);
+  std::size_t conv = (std::size_t)std::max(c.gdn_conv_kernel - 1, 0) * Cd * 2;
+  if (c.hc() && c.ple_layer >= 0) {
+    conv += (std::size_t)(c.ple_conv_kernel - 1) * c.ple_ngram *
+            c.hc_count * c.hidden * 2 + 8;
+  }
+  const std::size_t state = linear *
+      (conv + (std::size_t)c.gdn_v_heads * c.gdn_v_dim * c.gdn_k_dim * 4);
   // A cached MoE's step takes the expert cache's handshake (encode_moe_
   // mlp_'s turns), which keeps a context's linear-layer state out of place
   // -- the GDN ring, three slots -- and its control words, mailboxes and
   // a turn's input rows. Booked for every MoE: a resident one takes none,
   // and the plan cannot tell the two apart.
   const std::size_t xhs = handshake_bytes(c);
-  if (c.hc()) {
-    // its own figure books one context (and its slots)
-    return hc_run_bytes(c, kv_tokens) + xhs +
-           (ctxs - 1) * state * (c.is_moe() ? 3 : 1) +
-           (i8 && matrix_cores ? hc_i8_bytes(c, i8_tier) : 0);
-  }
-  // the prompt, and the rows a forward takes of it (balanced pieces of at
-  // most prefill_piece_())
   const std::int64_t prompt = std::max<std::int64_t>(
       1, std::min<std::int64_t>(prompt_rows > 0 ? prompt_rows : kv_tokens,
                                 c.max_seq));
-  const std::size_t n = (std::size_t)(
-      one_pass ? prompt
-               : std::min<std::int64_t>(prompt, prefill_piece_()));
+  const int limit = c.hc() ? std::min(hc_piece_rows(c), prefill_piece_())
+                           : one_pass ? (int)prompt : prefill_piece_();
+  const std::size_t n = (std::size_t)std::min<std::int64_t>(prompt, limit);
+  const auto* draft = chat ? chat->dflash.get() : nullptr;
+  std::size_t draft_bytes = 0;
+  if (draft != nullptr) {
+    MetalDFlashDrafter::Options opt;
+    opt.size_for_pool(c.page_tokens, c.max_pages);
+    opt.target_bf16 = chat->target_bf16;
+    draft_bytes = MetalDFlashDrafter::working_bytes(*draft, opt);
+    const std::size_t row = draft->target_layer_ids.size() * c.hidden * 2;
+    const std::size_t capture = row * draft->tap_rows((int)n, opt.max_context);
+    // The capture is gone before decode. Its GDN replay cache, taps, IDs,
+    // input and seen masks are outside the separately claimed verify pool.
+    std::size_t decode;
+    if (c.hc()) {
+      const std::size_t block = std::min(draft->block_size, 8);
+      const std::size_t width = Cd + c.value_dim() + 2 * c.gdn_v_heads;
+      const std::size_t ple = c.ple_layer >= 0 ? 2 * c.hc_count * c.hidden : 0;
+      // The owed replay can still be live when the next verify runs.
+      const std::size_t replay = linear * (width * 2 + c.gdn_v_heads * 8) + ple;
+      decode = block * (2 * replay + row + 12 + c.vocab) + 2 * c.vocab;
+    } else {
+      const std::size_t replay = linear * (Cd * 2 + c.gdn_v_heads * 8);
+      decode = draft->block_size * (replay + row + 2 * c.hidden + 8 + c.vocab)
+               + c.vocab;
+    }
+    draft_bytes += std::max(capture, decode);
+  }
+  // MetalQwenModel keeps its root in addition to the contexts acquired
+  // by MetalQwenModelExec. That root never runs speculative decode.
+  const std::size_t root = chat ? state : 0;
+  if (c.hc()) {
+    // its own figure books one context (and its slots)
+    return hc_run_bytes(c, kv_tokens) + xhs + draft_bytes + root +
+           (ctxs - 1) * state * (c.is_moe() || draft ? 3 : 1) +
+           (i8 && matrix_cores ? hc_i8_bytes(c, i8_tier) : 0);
+  }
   const std::size_t H = c.hidden, D = c.head_dim, qd = c.qd(), kd = c.kd();
   const std::size_t keyd = c.key_dim(), vald = c.value_dim();
   const std::size_t Hv = c.gdn_v_heads, ffn = c.ffn_inner;
@@ -1271,15 +1304,20 @@ MetalQwenModel::run_bytes(const Config& c, std::int64_t kv_tokens,
     if (matrix_cores && !c.is_moe()) { wdeq = std::max(wdeq, 2 * ffn * H); }
     e2 += wdeq;
   }
-  // the prompt's embeddings: the muxer's rows, the copy, a piece's rows
-  e2 += 2 * (std::size_t)prompt * H + n * H;
+  // Chat gathers one piece in place. With an MTP seed, allow for the
+  // previous and incoming prefix hiddens. lm_run_bytes adds a media
+  // splice where supported. Other callers may pass whole embeddings.
+  e2 += n * H;
+  if (!chat || one_pass) { e2 += 2 * (std::size_t)prompt * H; }
   // (tune_mma_band_'s probe needs nothing here: its weight is the dequant
   // scratch above, and its rows and output are freed before the forward
   // that called it grows its own, which at those rows is far larger --
   // MEASURED on the 27B, an M5 Ultra, the peak the same tuned or pinned.)
   // the decode scratch: a step's buffers and the GQA partials
   e2 += 2 * (std::size_t)c.vocab + 2 * Nfq + 2 * Nf + 4 * ffn + 8 * H;
-  e4 += (std::size_t)c.n_heads * 64 * (D + 2);
+  // ensure_decode_scratch_ allocates the maximum split, plus a second
+  // set of partials in DecodeGqaAttnSet::prepare for head dim 256.
+  e4 += (std::size_t)c.n_heads * 256 * (D + 2) * (D == 256 ? 2 : 1);
   std::size_t b = 2 * e2 + 4 * e4;
   // the split-K matmul2d's f32 partial planes (MmaSplitK, kept with the
   // model): a down projection deep enough to split, from its row floor on,
@@ -1318,19 +1356,23 @@ MetalQwenModel::run_bytes(const Config& c, std::int64_t kv_tokens,
   const std::size_t page = (std::size_t)c.n_kv_heads * pt * D * 2;
   b += ((std::size_t)full + 1) * 2 * cap * page;
   b += (std::size_t)std::max(c.max_pages, 0) * 3 * 4;   // the page table
-  // A speculative decode (one_pass: an MTP head or a drafter) arms the GDN
+  // A speculative decode (even with prefix seeding off) arms the GDN
   // ring of the context it decodes, and the context keeps its shadow
   // slots until it goes: the dense MTP at its deepest (verify rows + 1
   // slots, the cursor's own among them) -- DFlash's double buffer fewer.
   // And an MTP head's own context, one page of K/V.
   // (The handshake's ring, above, is two of those slots.)
-  const std::size_t ring =
-      one_pass ? (std::size_t)MtpDepthChoice::kMax + 1
-               : c.is_moe() ? 2 : 0;
-  if (one_pass) {
+  const bool mtp = chat ? chat->mtp : one_pass;
+  std::size_t ring = mtp ? MtpDepthChoice::kMax + 1
+                         : (draft || c.is_moe()) ? 2 : 0;
+  if (const char* e = std::getenv("VPIPE_QWEN_PDECODE_DEPTH"); chat && e) {
+    const int depth = std::clamp(std::atoi(e), 1, 4);
+    if (depth > 1) { ring = std::max(ring, (std::size_t)depth); }
+  }
+  if (mtp) {
     b += (std::size_t)MtpHead::kCtxTokens * c.n_kv_heads * D * 2 * 2;
   }
-  return b + xhs + ctxs * state * (1 + ring);
+  return b + xhs + draft_bytes + root + state * ctxs * (1 + ring);
 }
 
 bool

@@ -16276,16 +16276,7 @@ int
 MetalQwenModel::dflash_tap_rows_(int n) const
 {
   if (!_dflash || n <= 0) { return 0; }
-  const DFlashConfig& dc = _dflash->config();
-  int need = 0;
-  for (const int w : dc.layer_window) {
-    // A sliding layer sees the w - 1 positions before the block; a full
-    // one everything its cache can hold.
-    need = std::max(need, w > 0 ? w - 1
-                                : std::max(_dflash->options().max_context,
-                                           1024));
-  }
-  return std::min(n, need);
+  return _dflash->config().tap_rows(n, _dflash->options().max_context);
 }
 
 void

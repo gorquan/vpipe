@@ -13,6 +13,7 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <utility>
 
 namespace vpipe::genai {
@@ -528,7 +529,7 @@ struct MetalDFlashDrafter::Impl {
   static constexpr int kAttnChunk = 128;   // ring slots a chunk, at least
   static constexpr int kAttnParts = 64;    // chunks a row, at most
   static int attn_parts(int cap) {
-    return std::clamp((cap + kAttnChunk - 1) / kAttnChunk, 1, kAttnParts);
+    return std::min(1 + (cap - 1) / kAttnChunk, kAttnParts);
   }
   // Boundary converters, used only when the target is f16; and the
   // embedding scale, which acts on the drafter's own bf16 rows.
@@ -786,6 +787,53 @@ MetalDFlashDrafter::Impl::qk_prep(ComputeEncoder& enc, const SharedBuffer& x,
 // ---------------------------------------------------------------------
 
 MetalDFlashDrafter::~MetalDFlashDrafter() = default;
+
+void
+MetalDFlashDrafter::Options::size_for_pool(int page_tokens, int max_pages)
+{
+  const auto cap = (std::int64_t)page_tokens * max_pages;
+  max_context = cap > 0 ? (int)std::clamp<std::int64_t>(
+                              cap, 1024, std::numeric_limits<int>::max())
+                        : 32768;
+}
+
+int
+DFlashConfig::tap_rows(int rows, int max_context) const
+{
+  int need = 0;
+  for (const int w : layer_window) {
+    // A sliding layer sees the w - 1 positions before the block.
+    need = std::max(need, w > 0 ? w - 1 : std::max(max_context, 1024));
+  }
+  return std::min(rows, need);
+}
+
+std::size_t
+MetalDFlashDrafter::working_bytes(const DFlashConfig& c, const Options& opt)
+{
+  const std::size_t H = c.hidden, kd = c.kvd();
+  std::size_t bytes = (std::size_t)c.head_dim / 2 * 4;  // inv_freq
+  int parts = 1;
+  for (const int w : c.layer_window) {
+    const int cap = w > 0 ? w : std::max(opt.max_context, 1024);
+    bytes += (std::size_t)cap * (4 * kd + 4);  // K/V and position tags
+    parts = std::max(parts, Impl::attn_parts(cap));
+  }
+  // load()'s block buffers: residuals, QKV, attention, convolution, MLP,
+  // logits, selector, top-k candidates, confidence and split partials.
+  const std::size_t block = std::max(c.block_size, 16);
+  const std::size_t groups = c.conv_group > 0 ? H / c.conv_group : 1;
+  const std::size_t elements =
+      6 * H + 2 * (std::size_t)c.qd() + 2 * kd +
+      2 * std::max(c.conv_kernel, 1) * groups + 2 * (std::size_t)c.ffn +
+      c.vocab + std::max(c.selector_rank, 1);
+  bytes += block * (2 * elements + 2 * (Impl::kTopkParts + 1) * 16 * 4 + 4);
+  bytes += block * c.n_heads * (parts + 1) * (c.head_dim + 2) * 4;
+  if (!opt.target_bf16) { bytes += block * H * 4; }
+  // cat, ctx, ctxn and kv are reused for each ingest chunk.
+  return bytes + Impl::kIngestChunk * 2 *
+                     ((c.target_layer_ids.size() + 2) * H + 2 * kd);
+}
 
 const std::string&
 MetalDFlashDrafter::dir() const noexcept
@@ -1156,6 +1204,8 @@ MetalDFlashDrafter::load(std::shared_ptr<WeightSet> ws, MetalCompute* mc,
 
   // RoPE inverse frequencies over the full head, as HF's default rope.
   m.inv_freq = mc->make_shared_buffer((std::size_t)c.head_dim / 2 * 4);
+  if (m.inv_freq.empty()) { return fail("failed to allocate RoPE frequencies"); }
+  m.scratch_bytes += m.inv_freq.byte_size();
   {
     auto* f = static_cast<float*>(m.inv_freq.contents());
     for (int i = 0; i < c.head_dim / 2; ++i) {
@@ -1247,6 +1297,12 @@ std::size_t
 MetalDFlashDrafter::resident_bytes() const noexcept
 {
   return _impl ? _impl->weight_bytes + _impl->scratch_bytes : 0;
+}
+
+std::size_t
+MetalDFlashDrafter::working_bytes() const noexcept
+{
+  return _impl ? _impl->scratch_bytes : 0;
 }
 
 void

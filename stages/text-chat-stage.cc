@@ -1038,15 +1038,14 @@ TextChatStage::spec_scratch_label_(const std::string& dir)
 genai::LmRunShape
 TextChatStage::run_shape_(const std::string& dir) const
 {
-  // the page pool, a conversation's context and the one parked with the
-  // warm model; an MTP head's seed or a DFlash drafter's taps prefill the
-  // prompt in one forward
+  // The page pool, a conversation and the one parked with the warm model.
   genai::LmRunShape r;
   r.page_tokens = _page_tokens;
   r.max_pages = _max_pages;
   r.kv_tokens = (std::int64_t)_page_tokens * (std::int64_t)_max_pages;
   r.contexts = 2;
-  r.one_pass = _mtp_enabled || !_draft_model.empty();
+  r.paged_chat = true;
+  r.target_bf16 = _compute_dtype == "bf16";
   r.draft_head = own_draft_head_(dir);
   r.i8_prefill = _i8_prefill;
   r.i8_tier = _i8_prefill_tier;
@@ -1101,36 +1100,53 @@ TextChatStage::own_draft_head_(const std::string& dir) const
 }
 
 std::size_t
-TextChatStage::spec_scratch_bytes_(const std::string& dir) const
+TextChatStage::plan_spec_(const std::string& dir, genai::LmRunShape& run) const
 {
 #ifdef VPIPE_BUILD_APPLE_SILICON
-  // The rounds' widest: a DFlash block, or MTP's anchor + two drafts.
-  if (_draft_model.empty() && !_mtp_enabled) { return 0; }
   // DeepSeek's verify rows fit the forward's own scratch, which its
   // weight claim books (a block's draft scratch with the head)
-  if (own_draft_head_(dir)) { return 0; }
-  int rows = 0;
-  bool mtp = false;
+  if (run.draft_head) { return 0; }
   genai::ModelLoader loader(session());
   const auto mcfg = loader.load_config(dir);
   if (!mcfg.has_value() || mcfg->hidden <= 0) { return 0; }
-  if (!_draft_model.empty()) {
-    const auto dc = genai::DFlashConfig::from_dir(
-        resolve_model_dir(session(), _draft_model));
-    rows = dc.has_value() ? dc->block_size : 16;
-  } else if (_mtp_enabled) {
-    std::error_code ec;
-    namespace fs = std::filesystem;
-    mtp = !_mtp_model.empty() || mcfg->num_nextn_layers > 0
-          || fs::exists(dir + "/mtp.safetensors", ec)
-          || fs::exists(dir + "/optiq/mtp.safetensors", ec);
-    rows = mtp ? 3 : 0;
+  std::error_code ec;
+  namespace fs = std::filesystem;
+  bool head = !_mtp_model.empty() || fs::exists(dir + "/mtp.safetensors", ec)
+              || fs::exists(dir + "/optiq/mtp.safetensors", ec);
+  if (genai::lm_family(mcfg->architecture) == genai::LmFamily::kQwen &&
+      !genai::qwen4_hc_architecture(mcfg->architecture)) {
+    // The preference defaults on. A conversion may omit the head or
+    // carry it in the main weights; use the loader's tensor name. Keep
+    // the larger bound when the headers are unavailable.
+    if (!head) {
+      const auto w = genai::MetalLlamaWeights::open_model(dir);
+      head = !w || w->has("mtp.fc.weight");
+    }
+    run.mtp_weights = head;
+  } else {
+    head = head || mcfg->num_nextn_layers > 0;
   }
-  if (rows == 0) { return 0; }
-  return genai::MetalQwenModel::verify_scratch_bytes(
-      genai::MetalQwenModel::config_from(*mcfg), rows, mtp);
+  run.mtp = _mtp_enabled && head;
+  run.one_pass = run.mtp && _mtp_prefix_seed;
+  if (!run.mtp && _draft_model.empty()) { return 0; }
+  const auto c = genai::MetalQwenModel::config_from(*mcfg);
+  using Qwen = genai::MetalQwenModel;
+  // DFlash takes over when attached, MTP can run if attachment fails.
+  // Book the larger verify pool once.
+  std::size_t verify = run.mtp ? Qwen::verify_scratch_bytes(c, 4, true) : 0;
+  if (!_draft_model.empty()) {
+    auto dc = genai::DFlashConfig::from_dir(
+        resolve_model_dir(session(), _draft_model));
+    verify = std::max(verify, Qwen::verify_scratch_bytes(
+        c, dc ? dc->block_size : 16, false));
+    if (dc) {
+      run.dflash = std::make_shared<genai::DFlashConfig>(std::move(*dc));
+    }
+  }
+  return verify;
 #else
   (void)dir;
+  (void)run;
   return 0;
 #endif
 }
@@ -1157,8 +1173,10 @@ TextChatStage::declare_resources() const
   // leaves it holding), what it runs in and its vision tower at the
   // largest picture a turn may bring -- max_picture_tokens' where set, the
   // bound its encode holds every picture to; the drafter whole.
+  auto run = run_shape_(dirs[0]);
+  const std::size_t verify = plan_spec_(dirs[0], run);
   std::vector<ResourceClaim> out = model_memory::lm_claims(
-      session(), dirs[0], id(), run_shape_(dirs[0]), 0, _max_picture_tokens,
+      session(), dirs[0], id(), run, 0, _max_picture_tokens,
       (std::size_t)std::max<std::int64_t>(0, _memory_limit_mb) << 20,
       (std::size_t)std::max<std::int64_t>(0, _expert_cache_mb) << 20,
       _ngram_resident, vision_dir_(dirs[0]));
@@ -1174,8 +1192,7 @@ TextChatStage::declare_resources() const
   // MB on a 27B: the long-context attention's partials, a block's
   // logits). Withdrawn at load when no drafter attaches.
   for (auto& c : model_memory::scratch_claims(
-           spec_scratch_label_(dirs[0]), spec_scratch_bytes_(dirs[0]),
-           {})) {
+           spec_scratch_label_(dirs[0]), verify, {})) {
     out.push_back(std::move(c));
   }
   return out;
@@ -1271,17 +1288,17 @@ TextChatStage::initialize(RuntimeContext& ctx)
   }
   // Kept warm past this graph: the next chat's load is handed this one.
   if (_keep_loaded > 0) { mgr->keep_warm(_lm, spec.hf_dir, _keep_loaded); }
-  // No drafter will run: the verify's scratch is never made.
+  // A warm model may still have the previous stage's preference. A
+  // successfully attached DFlash always supersedes MTP, including its
+  // whole-prompt prefix seed.
   {
     const std::string d = _lm->spec_drafter();
-    if (d.empty()
-        || (d == genai::spec_decode::kDrafterMtp && !_mtp_enabled)) {
+    const bool mtp = d == genai::spec_decode::kDrafterMtp;
+    _lm->set_mtp_prefix_seed(mtp && _mtp_enabled && _mtp_prefix_seed);
+    if (d.empty() || (mtp && !_mtp_enabled)) {
       mgr->revise_scratch(spec_scratch_label_(spec.hf_dir), 0);
     }
   }
-  // Apply the MTP prefix-seed preference before any prefill (no-op unless the
-  // model carries a metal MTP head). Chat is decode-bound, so default on.
-  if (_mtp_enabled) { _lm->set_mtp_prefix_seed(_mtp_prefix_seed); }
   // Accelerated mode (LOSSY, opt-in): dynamic-int8 prefill GEMMs. No-op on
   // backends without the route; env VPIPE_I8_GEMM overrides either way.
   // Asked off too: a model kept warm is handed over as the last stage left

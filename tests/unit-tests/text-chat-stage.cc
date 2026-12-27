@@ -28,6 +28,7 @@
 #include "generative-models/model-loader.h"
 #include "generative-models/qwen3/metal-qwen-model.h"
 #include "generative-models/qwen3/metal-qwen-vision.h"
+#include "generative-models/shared/dflash-drafter.h"
 #endif
 
 #include "common/media-line.h"
@@ -464,10 +465,9 @@ TEST(text_chat_stage, mtp_flag_parsed) {
 }
 
 // A drafter's verify keeps its scratch for the model's life, so the plan
-// books it -- the figure MetalQwenModel::verify_scratch_bytes gives for
-// MTP's three rows -- and books nothing when no drafter will run.
-// Reads the checkpoint's config only. VPIPE_QWEN_OPTIQ_TEST_MODEL_PATH (a
-// model carrying its MTP head).
+// books the anchor and up to three drafts, and books nothing when no
+// drafter will run. Reads the config and tensor headers only.
+// VPIPE_QWEN_OPTIQ_TEST_MODEL_PATH (a model carrying its MTP head).
 TEST(text_chat_stage, a_drafter_s_verify_scratch_is_planned) {
   const char* path = std::getenv("VPIPE_QWEN_OPTIQ_TEST_MODEL_PATH");
   if (path == nullptr || *path == 0) { return; }
@@ -493,12 +493,105 @@ TEST(text_chat_stage, a_drafter_s_verify_scratch_is_planned) {
   const auto mc = loader.load_config(path);
   ASSERT_TRUE(mc.has_value());
   const std::size_t want = genai::MetalQwenModel::verify_scratch_bytes(
-      genai::MetalQwenModel::config_from(*mc), 3, /*mtp_head=*/true);
+      genai::MetalQwenModel::config_from(*mc), 4, /*mtp_head=*/true);
   std::printf("[text_chat] MTP verify scratch planned %zu, want %zu\n",
               booked(true), want);
   EXPECT_TRUE(want > 0 && booked(true) == want);
 #endif
   EXPECT_TRUE(booked(false) == 0);
+}
+
+// Configs and tensor headers only. A text-chat prompt can fill the explicit
+// pool past config_from's default. DFlash has a separate verify claim.
+TEST(text_chat_stage, qwen_plans_the_configured_pool_and_drafter) {
+  Session sess;
+  CerrSilencer hush;
+  string path = (filesystem::temp_directory_path() / "chat-plan.XXXXXX").string();
+  const auto created = ::mkdtemp(path.data());
+  ASSERT_TRUE(created != nullptr);
+  if (!created) { return; }
+  const string draft = path + "/draft";
+  filesystem::create_directory(draft);
+  ofstream(path + "/config.json") << R"({
+    "architectures":["Qwen3_5ForConditionalGeneration"],
+    "quantization":{"bits":4,"group_size":64}, "text_config":{
+    "hidden_size":512, "num_hidden_layers":2, "num_attention_heads":4,
+    "num_key_value_heads":2, "head_dim":128, "intermediate_size":1024,
+    "vocab_size":4096}})";
+  ofstream(draft + "/config.json") << R"({
+    "architectures":["DFlashDraftModel"], "hidden_size":512,
+    "num_hidden_layers":1, "num_attention_heads":8, "num_key_value_heads":2,
+    "head_dim":64, "intermediate_size":1024, "vocab_size":4096,
+    "layer_types":["full_attention"], "dflash_config":{
+    "block_size":8, "target_layer_ids":[0,1], "mask_token_id":1}})";
+  auto weights = [&](const string& name) {
+    string header = "{\"" + name +
+        R"(":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}})";
+    while (header.size() % 8) { header += ' '; }
+    ofstream file(path + "/model.safetensors", ios::binary);
+    const uint64_t len = header.size();
+    file.write(reinterpret_cast<const char*>(&len), sizeof(len));
+    file << header << string(4, '\0');
+  };
+  struct Plan { size_t run = 0, verify = 0; };
+  auto plan = [&](int pages, bool attach, bool mtp = true, bool seed = true) {
+    auto cfg = FlexData::make_object();
+    cfg.as_object().insert("hf_dir", FlexData::make_string(path));
+    cfg.as_object().insert("max_pages", FlexData::make_int(pages));
+    if (!mtp) { cfg.as_object().insert("mtp", FlexData::make_bool(false)); }
+    if (!seed) {
+      cfg.as_object().insert("mtp_prefix_seed", FlexData::make_bool(false));
+    }
+    if (attach) {
+      cfg.as_object().insert("draft_model", FlexData::make_string(draft));
+    }
+    TextChatStage s(&sess, "chat", vector<InEdge>{}, std::move(cfg));
+    Plan p;
+    for (const auto& c : s.declare_resources()) {
+      if (c.kind != model_memory::kScratchKind) { continue; }
+      const auto bytes = stoull(c.key.substr(c.key.rfind('|') + 1));
+      if (c.key.starts_with(genai::lm_run_label(path) + "|")) { p.run += bytes; }
+      if (c.key.starts_with("spec-verify:")) { p.verify += bytes; }
+    }
+    return p;
+  };
+  const auto unknown = plan(192, false);
+  weights("model.norm.weight");
+  const Plan small = plan(160, false), big = plan(192, false);
+  const Plan external = plan(192, true);
+  // At least two full K/V layers over the additional 32 pages.
+  EXPECT_TRUE(small.run > 0 && big.run >= small.run + 32u * 512 * 2 * 256 * 4);
+  EXPECT_TRUE(big.verify == 0);
+  EXPECT_TRUE(big.run == plan(192, false, false).run);
+  weights("mtp.fc.weight");
+  const Plan seeded = plan(192, false), unseeded = plan(192, false, true, false);
+  EXPECT_TRUE(unknown.run == seeded.run && seeded.run > unseeded.run);
+  EXPECT_TRUE(seeded.verify > 0 && seeded.verify == unseeded.verify);
+  const Plan disabled = plan(192, false, false);
+  // The head still selects the de-fused affine layout at load.
+  EXPECT_TRUE(disabled.verify == 0 && disabled.run > big.run);
+  const Plan attached = plan(192, true, false);
+  const Plan fallback = plan(192, true);
+  EXPECT_TRUE(fallback.run == max(seeded.run, attached.run));
+  EXPECT_TRUE(fallback.verify == max(seeded.verify, attached.verify));
+  // The same head in a sibling file, in either layout.
+  filesystem::rename(path + "/model.safetensors", path + "/mtp.safetensors");
+  weights("model.norm.weight");
+  EXPECT_TRUE(plan(192, false).run == seeded.run);
+  filesystem::create_directory(path + "/optiq");
+  filesystem::rename(path + "/mtp.safetensors", path + "/optiq/mtp.safetensors");
+  EXPECT_TRUE(plan(192, false).verify == seeded.verify);
+  const auto d = genai::DFlashConfig::from_dir(draft);
+  const auto m = genai::ModelLoader(&sess).load_config(path);
+  filesystem::remove_all(path);
+  ASSERT_TRUE(d && m);
+  if (!d || !m) { return; }
+  genai::MetalDFlashDrafter::Options opt;
+  opt.size_for_pool(512, 192);
+  EXPECT_TRUE(external.run > big.run +
+              genai::MetalDFlashDrafter::working_bytes(*d, opt));
+  EXPECT_TRUE(external.verify == genai::MetalQwenModel::verify_scratch_bytes(
+      genai::MetalQwenModel::config_from(*m), d->block_size, false));
 }
 
 // max_picture_tokens: refused below 0; the plan books the tower's encode

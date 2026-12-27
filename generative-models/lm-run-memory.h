@@ -10,6 +10,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 
 namespace vpipe {
@@ -17,6 +18,8 @@ class SessionContextIntf;
 }
 
 namespace vpipe::genai {
+
+struct DFlashConfig;
 
 // The built-in families a config.json `architecture` loads as (the one
 // list LoadedLanguageModel picks its exec by); kNone for any other -- a
@@ -57,8 +60,7 @@ struct LmRunShape {
   // cap -- and the branches'. 0: the contexts are independent, each at
   // most that cap. Either way never past the pool.
   std::int64_t branch_tokens = 0;
-  // The whole prompt in one forward: a Qwen MTP head's prefix seed, a
-  // DFlash drafter's taps.
+  // The whole prompt in one forward, e.g. a Qwen MTP head's prefix seed.
   bool one_pass = false;
   // A model's own draft head loaded: DeepSeek-V4.1's DSpark (mtp.*),
   // Inkling 2's (the dspark-*.gguf beside it).
@@ -68,6 +70,16 @@ struct LmRunShape {
   // stage's i8_prefill_tier (i8-prefill-tier.h; token, the default).
   bool i8_prefill = false;
   int i8_tier = 2;
+  // Text-chat's paged Qwen model can fill its entire configured pool.
+  // MTP still decodes if prefix seeding is off. An external drafter
+  // has its own cache and workspace, once per load.
+  bool paged_chat = false;
+  // Even with MTP decode disabled, a head changes an affine stack's
+  // layout at load: its MLP runs two projections instead of a fused one.
+  bool mtp_weights = false;
+  bool mtp = false;
+  std::shared_ptr<const DFlashConfig> dflash;
+  bool target_bf16 = true;
 };
 
 // The bytes a load of `dir` allocates to run in `shape` -- its K/V and

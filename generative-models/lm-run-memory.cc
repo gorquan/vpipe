@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <filesystem>
+#include <limits>
 #include <system_error>
 
 namespace vpipe::genai {
@@ -143,6 +144,15 @@ lm_run_bytes(const SessionContextIntf* session, const std::string& dir,
       MetalQwenModel::Config c = MetalQwenModel::config_from(*mc);
       c.page_tokens = shape.page_tokens;
       c.max_pages = (int)shape.max_pages;
+      // ContextManager::append on the paged path stops at the pool.
+      // config_from's 16384 default sizes an *unspecified* pool; it
+      // does not stop a text-chat turn from filling an explicit one.
+      // Change only this estimate, never the model or its window.
+      if (shape.paged_chat && !c.hc() && c.page_tokens > 0 && c.max_pages > 0) {
+        c.max_seq = (int)std::min<std::int64_t>(
+            (std::int64_t)c.page_tokens * c.max_pages,
+            std::numeric_limits<int>::max());
+      }
       const std::int64_t kv = kv_bound_(shape, c.max_seq);
       const bool affine = uniform_affine_(dir, *mc);
       // the int8 prefill as its context decides (VPIPE_I8_GEMM and
@@ -159,10 +169,29 @@ lm_run_bytes(const SessionContextIntf* session, const std::string& dir,
                : t == "token" || t == "2"  ? 2
                                            : tier;
       }
-      return MetalQwenModel::run_bytes(c, kv, ctxs, shape.one_pass, !affine,
-                                       cores, 0,
-                                       !affine && dense_qwen_(dir, c), i8,
-                                       tier);
+      // A media-capable chat can take prefill_multimodal_metal's f32
+      // path: both assembled and gathered text rows, the 16-bit upload,
+      // and two mRoPE tables. A text-only chat gathers just one piece.
+      std::size_t splice = 0;
+      if (shape.paged_chat && (mc->vision.present || mc->audio.present)) {
+        const auto rows = (std::size_t)std::min<std::int64_t>(kv, c.max_seq);
+        splice = rows * (10 * (std::size_t)c.hidden + 4 * c.rotary_dim);
+      }
+      const bool dense = !affine && dense_qwen_(dir, c);
+      auto bytes = [&](const LmRunShape& r) {
+        return MetalQwenModel::run_bytes(
+            c, kv, ctxs, r.one_pass, !affine || r.mtp_weights, cores, 0,
+            dense, i8, tier, r.paged_chat ? &r : nullptr);
+      };
+      if (shape.mtp && shape.dflash) {
+        // A draft that fails to attach leaves the MTP path available.
+        // Only that fallback can need a one-pass seed.
+        auto attached = shape, fallback = shape;
+        attached.mtp = attached.one_pass = false;
+        fallback.dflash.reset();
+        return splice + std::max(bytes(attached), bytes(fallback));
+      }
+      return splice + bytes(shape);
     }
     case LmFamily::kGemma: {
       // as LoadedLanguageModel loads it: the pool capped at 128 pages, the

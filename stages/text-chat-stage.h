@@ -282,7 +282,7 @@ private:
   // arena's name for the model in `dir`, and what it grows to when a
   // drafter will run (0 when none will).
   static std::string spec_scratch_label_(const std::string& dir);
-  std::size_t spec_scratch_bytes_(const std::string& dir) const;
+  std::size_t plan_spec_(const std::string& dir, genai::LmRunShape& run) const;
   // Whether `mtp` asks for a draft head the model carries but loads only
   // when asked (DeepSeek-V4.1's DSpark).
   // How this stage runs its LM, for the plan's figure of what it runs in

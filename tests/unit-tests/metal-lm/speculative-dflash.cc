@@ -331,6 +331,13 @@ TEST(metal_lm_smoke, dflash_prefill_pieces_keep_the_prompt_suffix) {
   ASSERT_TRUE(fx.model != nullptr);
   if (!fx.model || fx.model->config().hc()) { return; }
   auto& m = *fx.model;
+  const auto* d = m.dflash();
+  const auto planned = genai::MetalDFlashDrafter::working_bytes(
+      d->config(), d->options());
+  EXPECT_TRUE(d->working_bytes() > 0 && d->working_bytes() <= planned);
+  EXPECT_TRUE(planned < d->resident_bytes());
+  std::printf("[dflash prefill] drafter workspace: %zu bytes held, %zu booked\n",
+              d->working_bytes(), planned);
   constexpr const char* key = "VPIPE_QWEN_PREFILL_CHUNK";
   struct Restore {
     const char* name;

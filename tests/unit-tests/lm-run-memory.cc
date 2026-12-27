@@ -13,6 +13,7 @@
 #include "generative-models/muse-glimmer/metal-muse-glimmer-model.h"
 #include "generative-models/llama3/metal-llama-weights.h"
 #include "generative-models/qwen3/metal-qwen-model.h"
+#include "generative-models/shared/dflash-drafter.h"
 #include "generative-models/shared/stream-sizing.h"
 #include "generative-models/shared/gguf-convert.h"
 #include "pipeline/resource-claim-delivery.h"
@@ -45,6 +46,106 @@ env_(const char* k)
 }
 
 }  // namespace
+
+// No weights or matrix cores needed. A full draft layer follows the load's
+// pool, even for a short append. Sliding ones keep their own windows.
+TEST(lm_run_memory, dflash_cache_and_workspace)
+{
+  DFlashConfig d;
+  d.hidden = 512;
+  d.ffn = 1024;
+  d.vocab = 4096;
+  d.n_heads = 8;
+  d.n_kv_heads = 2;
+  d.head_dim = 64;
+  d.n_layers = 2;
+  d.layer_window = {256, 768};
+  d.target_layer_ids = {0, 1};
+  d.block_size = 8;
+  using Draft = MetalDFlashDrafter;
+  Draft::Options opt;
+  opt.size_for_pool(256, 1);
+  EXPECT_TRUE(opt.max_context == 1024);
+  const auto sliding = Draft::working_bytes(d, opt);
+  opt.size_for_pool(512, 16);
+  EXPECT_TRUE(Draft::working_bytes(d, opt) == sliding);
+  EXPECT_TRUE(d.tap_rows(2000, opt.max_context) == 767);
+  d.layer_window[0] = 0;
+  EXPECT_TRUE(d.tap_rows(2000, opt.max_context) == 2000);
+  EXPECT_TRUE(d.tap_rows(10000, opt.max_context) == 8192);
+  const auto full = Draft::working_bytes(d, opt);
+  opt.size_for_pool(512, 48);
+  // The split count has reached its ceiling, so just the K/V and tags grow.
+  EXPECT_TRUE(Draft::working_bytes(d, opt) - full ==
+              32u * 512 * (4 * d.kvd() + 4));
+  const auto bf16 = Draft::working_bytes(d, opt);
+  opt.target_bf16 = false;
+  EXPECT_TRUE(Draft::working_bytes(d, opt) - bf16 == 16u * d.hidden * 4);
+}
+
+TEST(lm_run_memory, qwen_chat_separates_history_pieces_and_draft_state)
+{
+  constexpr const char* chunk = "VPIPE_QWEN_PREFILL_CHUNK";
+  constexpr const char* depth = "VPIPE_QWEN_PDECODE_DEPTH";
+  const std::string old_chunk = env_(chunk), old_depth = env_(depth);
+  const bool had_chunk = std::getenv(chunk), had_depth = std::getenv(depth);
+  ::setenv(chunk, "512", 1);
+  ::setenv(depth, "1", 1);
+  MetalQwenModel::Config c;
+  c.page_tokens = 512;
+  c.max_pages = 64;
+  c.max_seq = c.page_tokens * c.max_pages;
+  c.n_layers = 2;
+  c.full_attn_interval = 2;
+  c.use_bf16 = true;
+  LmRunShape chat;
+  chat.paged_chat = true;
+  chat.contexts = 2;
+  auto bytes = [&](int rows, bool cores = false) {
+    return MetalQwenModel::run_bytes(c, rows, chat.contexts, chat.one_pass,
+                                    false, cores, 0, false, false, 2, &chat);
+  };
+  // The gather reads the entire history, even with a fixed activation size.
+  const auto plain = bytes(c.max_seq);
+  const auto small = bytes(4096, true) - bytes(4096);
+  EXPECT_TRUE(bytes(c.max_seq, true) - plain - small ==
+              4u * c.kd() * (c.max_seq - 4096));
+  auto d = std::make_shared<DFlashConfig>();
+  d->hidden = c.hidden;
+  d->vocab = c.vocab;
+  d->n_heads = 20;
+  d->n_kv_heads = 4;
+  d->head_dim = 128;
+  d->ffn = c.ffn_inner;
+  d->n_layers = 1;
+  d->layer_window = {0};
+  d->block_size = 8;
+  d->target_layer_ids = {0, 1};
+  chat.dflash = d;
+  const auto draft = bytes(c.max_seq);
+  const std::size_t state = (c.gdn_conv_kernel - 1) * c.gdn_conv_dim * 2 +
+                            c.gdn_v_heads * c.gdn_k_dim * c.gdn_v_dim * 4;
+  const auto held = MetalDFlashDrafter::working_bytes(*d, {});
+  // Two shadows per context; one cache and one tap buffer across the load.
+  const std::size_t tap_row = 2 * c.hidden * 2;
+  EXPECT_TRUE(draft - plain == held + 4 * state + 512 * tap_row);
+  ::setenv(chunk, "0", 1);
+  const auto unsplit = bytes(c.max_seq);
+  chat.dflash.reset();
+  EXPECT_TRUE(unsplit - bytes(c.max_seq) == held + 4 * state + c.max_seq * tap_row);
+  chat.mtp = true;
+  chat.one_pass = true;
+  const auto seeded = bytes(c.max_seq);
+  ::setenv(chunk, "512", 1);
+  EXPECT_TRUE(bytes(c.max_seq) == seeded);
+  chat.one_pass = false;
+  EXPECT_TRUE(bytes(c.max_seq) < seeded);
+  EXPECT_TRUE(bytes(c.max_seq) >= plain + 8 * state);
+  if (had_chunk) { ::setenv(chunk, old_chunk.c_str(), 1); }
+  else { ::unsetenv(chunk); }
+  if (had_depth) { ::setenv(depth, old_depth.c_str(), 1); }
+  else { ::unsetenv(depth); }
+}
 
 // THE PLAN'S FIGURE FOR A LANGUAGE MODEL'S RUN, against what it allocates:
 // each family here loaded through the manager into a 17-page pool (8704

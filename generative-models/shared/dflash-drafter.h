@@ -88,6 +88,7 @@ struct DFlashConfig {
   const char* kind() const noexcept { return v2() ? "dflash2" : "dflash"; }
   int qd()  const noexcept { return n_heads * head_dim; }
   int kvd() const noexcept { return n_kv_heads * head_dim; }
+  int tap_rows(int rows, int max_context) const;
 
   // Parse `dir`/config.json -- or, with none, the llama.cpp GGUF `dir`
   // names (the file, or the one in the folder: gguf-dflash.h). Nullopt
@@ -141,6 +142,7 @@ public:
     // Cache capacity of a FULL-attention layer, in positions (a sliding
     // layer holds its window). Past it the oldest positions are dropped.
     int  max_context = 32768;
+    void size_for_pool(int page_tokens, int max_pages);
   };
 
   ~MetalDFlashDrafter();
@@ -161,6 +163,10 @@ public:
 
   // Bytes the drafter holds: weights + the context caches.
   std::size_t resident_bytes() const noexcept;
+  // Context caches and workspace, excluding the separately booked weights.
+  // The pre-load bound includes split attention even on a device without it.
+  static std::size_t working_bytes(const DFlashConfig& c, const Options& opt);
+  std::size_t working_bytes() const noexcept;
   // The FLOPs encoded since the last call (the drafter's GEMMs, its
   // attention at the pairs it reads, the target's head over the drafts),
   // for the caller to hang on the command buffer it commits.

@@ -605,9 +605,7 @@ MetalQwenModelExec::attach_drafter(const std::string& dir, int bits,
   opt.target_bf16 = _model->config().use_bf16;
   // A full-attention drafter layer caches the whole context: size it to
   // what this model's KV can hold.
-  const int kv_cap =
-      _model->config().page_tokens * _model->config().max_pages;
-  opt.max_context = kv_cap > 0 ? std::max(1024, kv_cap) : 32768;
+  opt.size_for_pool(_model->config().page_tokens, _model->config().max_pages);
   // A drafter's GGUF named by its folder (no config.json): the file, as
   // a GGUF's weights open by it.
   std::string from = dir;

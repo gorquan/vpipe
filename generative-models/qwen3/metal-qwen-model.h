@@ -55,6 +55,7 @@ struct ModelConfig;
 class I8GemmContext;   // fwd (shared/i8-gemm.h)
 class WeightSet;       // generative-models/weight-set.h
 class MetalDFlashDrafter;   // shared/dflash-drafter.h
+struct LmRunShape;
 class DFlashTarget;         // shared/dflash-drafter.h
 class MetalLlamaWeights;   // llama3/metal-llama-weights.h
 class MoeExpertCache;      // moe-expert-cache.h
@@ -842,10 +843,9 @@ public:
   // grows with them).
   static std::size_t hc_forward_bytes(const Config& c, std::size_t n);
   // Any model's working memory beside its weights, for the LM stages'
-  // plan (lm_run_bytes): a prompt of up to max_seq rows of `kv_tokens`, its
-  // embeddings (the muxer's and the copy) and a prefill piece through
-  // forward_chunk_ (its buffers, element by element; the whole prompt in
-  // one with `one_pass` -- an MTP seed, a DFlash drafter's taps; the
+  // plan (lm_run_bytes): a prompt of up to max_seq rows of `kv_tokens`,
+  // its input and a prefill piece through forward_chunk_ (its buffers,
+  // element by element; the whole prompt with `one_pass` for an MTP seed;
   // matrix-core MLP's gate|up with `matrix_cores`; `plain_mlp`: a dense,
   // mixed or k-quant checkpoint's second MLP buffer), the dequantized-
   // weight scratch, the paged K/V of `kv_tokens` at the capacity the
@@ -863,13 +863,16 @@ public:
   // `i8`: the stage asked for the int8 prefill GEMMs (i8_prefill; taken
   // on matrix cores only) at `i8_tier` (i8_prefill_tier::Tier; token, the
   // default) -- its I8GemmContext's grow-only scratch at a prefill piece
-  // (a hyper-connection model's: hc_i8_bytes).
+  // (a hyper-connection model's: hc_i8_bytes). `chat`: the model's root,
+  // piecewise text input and drafter caches, taps and replay, excluding the
+  // separately claimed draft weights and verify scratch.
   static std::size_t run_bytes(const Config& c, std::int64_t kv_tokens,
                                int contexts, bool one_pass, bool plain_mlp,
                                bool matrix_cores,
                                std::int64_t prompt_rows = 0,
                                bool dense = false, bool i8 = false,
-                               int i8_tier = 2);
+                               int i8_tier = 2,
+                               const LmRunShape* chat = nullptr);
   // What a model's int8 prefill holds at `rows` rows, its activations at
   // most `k_act` deep and its widest projection [n_w, k_w]: on the
   // ACCURATE tier its I8GemmContext's (forward_bytes_bound: the codes, the
@@ -1257,7 +1260,18 @@ public:
   // can seed the drafter's KV with the prompt (higher draft acceptance, small
   // extra prefill cost). DEFAULT OFF -- a stage opts in (text-chat) or leaves
   // it off (realtime-vqa). VPIPE_MTP_NO_SEED hard-disables regardless.
-  void set_mtp_prefix_seed(bool on) noexcept { _mtp_seed_enabled = on; }
+  void set_mtp_prefix_seed(bool on) noexcept
+  {
+    _mtp_seed_enabled = on;
+    // A warm model can change stages. Drop the previous stage's prefix
+    // when the next one has no use (or memory budget) for it.
+    if (!on) {
+      _mtp_prefix_h = {};
+      _mtp_prefix_ids.clear();
+      _mtp_prefix_len = 0;
+      _mtp_prefix_valid = false;
+    }
+  }
   // Told after each piece of a prefill read in pieces (prefill-
   // progress.h): the tokens read so far of the call's. Empty: none.
   void set_prefill_progress(std::function<void(int, int)> fn)
