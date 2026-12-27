@@ -372,9 +372,13 @@ TEST(metal_lm_smoke, dflash_rejects_failed_metal_work_and_retries) {
 
   bad = branch();
   ASSERT_TRUE(m.prefill(bad, ids) == logits);
+  genai::MtpDecodeCtl ctl;
+  bool execution_failed = false;
+  ctl.execution_failed = &execution_failed;
   m.set_visit_hook(inject);
-  EXPECT_FALSE(m.dflash_decode(bad, first, 8, out, {}, 4));
+  EXPECT_FALSE(m.dflash_decode(bad, first, 8, out, ctl, 4));
   m.set_visit_hook({});
+  EXPECT_TRUE(execution_failed);
   EXPECT_TRUE(out.empty());
   EXPECT_TRUE(cm->seq_len_of(bad) == (int)ids.size());
   cm->release(bad);
@@ -384,7 +388,7 @@ TEST(metal_lm_smoke, dflash_rejects_failed_metal_work_and_retries) {
   bad = branch();
   ASSERT_TRUE(m.prefill(bad, ids) == logits);
   std::vector<std::int32_t> delivered;
-  genai::MtpDecodeCtl ctl;
+  execution_failed = false;
   ctl.on_round = [&](auto tokens) {
     delivered.insert(delivered.end(), tokens.begin(), tokens.end());
     m.set_visit_hook(inject);
@@ -392,6 +396,7 @@ TEST(metal_lm_smoke, dflash_rejects_failed_metal_work_and_retries) {
   };
   EXPECT_FALSE(m.dflash_decode(bad, first, 8, out, ctl, 4));
   m.set_visit_hook({});
+  EXPECT_TRUE(execution_failed);
   ASSERT_TRUE(!out.empty() && out.size() < expected.size());
   EXPECT_TRUE(out == delivered);
   EXPECT_TRUE(out.size() <= expected.size() &&
@@ -405,6 +410,7 @@ TEST(metal_lm_smoke, dflash_rejects_failed_metal_work_and_retries) {
   ASSERT_TRUE(m.prefill(stopped, ids) == logits);
   ctl.on_round = [](auto) { return false; };
   ASSERT_TRUE(m.dflash_decode(stopped, first, 8, out, ctl, 4));
+  EXPECT_FALSE(execution_failed);
   EXPECT_TRUE(out == delivered);
   cm->release(stopped);
 
@@ -1128,6 +1134,8 @@ TEST(metal_lm_smoke, dflash_chat_through_manager) {
     EXPECT_TRUE(lm->spec_generate(spec_ctx, first, kBudget,
                                   genai::SamplerParams{}, is_stop, on_toks,
                                   &produced, &hit, ids, 0, &sr));
+    EXPECT_TRUE(spec_ctx.valid());
+    EXPECT_FALSE(bag::flag(sr.extra, genai::spec_decode::kExecutionFailed));
     if (close_id >= 0) { lm->next_token_greedy(spec_ctx, close_id); }
     int mism = 0, first_mism = -1;
     for (std::size_t i = 0; i < std::min(ref.size(), got.size()); ++i) {

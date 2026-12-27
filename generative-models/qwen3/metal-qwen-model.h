@@ -111,6 +111,13 @@ struct MtpDecodeCtl {
   // The prompt the penalty seen-set starts from (pdecode_begin's `prompt`);
   // first_token is added to it. Unused without penalties.
   std::span<const std::int32_t> prime;
+  // Distinguish an unsafe failure from a declined first round. Internal
+  // to the Metal model; the exec reports it in SpecDecodeResult::extra.
+  bool* execution_failed = nullptr;
+  bool fail_execution() const {
+    if (execution_failed) { *execution_failed = true; }
+    return false;
+  }
 };
 
 class MetalQwenModel {

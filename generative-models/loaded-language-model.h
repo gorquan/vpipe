@@ -616,7 +616,10 @@ public:
                           std::string* err = nullptr);
   // mtp_generate's contract with whichever drafter is attached (DFlash
   // first). `block` = tokens a round verifies, 0 = the drafter's choice;
-  // `*stats` gets the rounds / drafted / accepted counters.
+  // `*stats` gets the rounds / drafted / accepted counters. False lets
+  // the caller decode normally. A terminal execution fault consumes the
+  // request, invalidates ctx and sets spec_decode::kExecutionFailed in
+  // stats->extra. Do not replay the already streamed prefix.
   bool spec_generate(
       Context& ctx, std::int32_t first_token, int max_tokens,
       const SamplerParams&                                      params,

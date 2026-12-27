@@ -15300,6 +15300,7 @@ MetalQwenModel::mtp_decode(ContextId cid, std::int32_t first_token,
                            int draft_len, long* accepted_out, long* rounds_out,
                            const MtpDecodeCtl& ctl)
 {
+  if (ctl.execution_failed) { *ctl.execution_failed = false; }
   if (_cfg.hc()) {
     // Qwen3.8-Flash-Next's Lightning head: its own loop (metal-qwen-hc.cc),
     // which sets its drafts a round itself.
@@ -15329,7 +15330,7 @@ MetalQwenModel::mtp_decode(ContextId cid, std::int32_t first_token,
     // Prefix-seed the drafter's KV with the captured prompt (auto when an MTP
     // head + a text prefill preceded this; no-op otherwise). The head then
     // attends over the whole prompt from round 1, lifting draft acceptance.
-    if (mtp_seed_prefix_(first_token) < 0) { return false; }
+    if (mtp_seed_prefix_(first_token) < 0) { return ctl.fail_execution(); }
   }
   // The depth -- the head's chained applications a round, the next
   // round's drafts: draft_len 1 or 2 pins it (VPIPE_MTP_DRAFT_LEN over the
@@ -15610,7 +15611,7 @@ MetalQwenModel::mtp_decode(ContextId cid, std::int32_t first_token,
     } else {
       x_fetched = _muxer->fetch_text(
           std::span<const std::int32_t>(drafts.data(), drafts.size()));
-      if (x_fetched.empty()) { return false; }
+      if (x_fetched.empty()) { return ctl.fail_execution(); }
       xK = &x_fetched;
     }
     if (!use_ring) { snapshot_gdn(/*save=*/true); }
@@ -15719,7 +15720,8 @@ MetalQwenModel::mtp_decode(ContextId cid, std::int32_t first_token,
       const int extra = _ctx->seq_len_of(cid) - round_start;
       if (extra > 0) { _ctx->kv_rollback(cid, extra); }
       if (!use_ring) { snapshot_gdn(/*save=*/false); }
-      if (!no_space || out_ids.empty()) { return false; }
+      if (!no_space) { return ctl.fail_execution(); }
+      if (out_ids.empty()) { return false; }
       break;
     }
     auto t_lc0 = mtp_clock::now();
@@ -15734,7 +15736,7 @@ MetalQwenModel::mtp_decode(ContextId cid, std::int32_t first_token,
         if (!lc.finish()) {
           _ctx->kv_rollback(cid, K);
           if (!use_ring) { snapshot_gdn(/*save=*/false); }
-          return false;
+          return ctl.fail_execution();
         }
       }
       const auto* o = static_cast<const std::int32_t*>(_lc_out.contents());
@@ -16009,7 +16011,7 @@ MetalQwenModel::mtp_decode(ContextId cid, std::int32_t first_token,
         auto t_rr0 = mtp_clock::now();
         prof_snap_ms += prof_ms(t_rb0, t_rr0);
         if (keep > 0) {
-          if (!gdn_replay_(cid, keep, gcache)) { return false; }
+          if (!gdn_replay_(cid, keep, gcache)) { return ctl.fail_execution(); }
           prof_rerun_ms += prof_ms(t_rr0, mtp_clock::now());
           ++prof_reruns;
         }
@@ -16647,6 +16649,7 @@ MetalQwenModel::dflash_decode(ContextId cid, std::int32_t first_token,
   out_ids.clear();
   if (ctl.hit_stop) { *ctl.hit_stop = false; }
   if (stats) { *stats = SpecStats{}; }
+  if (ctl.execution_failed) { *ctl.execution_failed = false; }
   if (!_dflash || !_dflash_hooks || n_steps <= 0) { return false; }
   if (_cfg.hc()) {
     return dflash_decode_hc_(cid, first_token, n_steps, out_ids, ctl, block,
@@ -16861,7 +16864,8 @@ MetalQwenModel::dflash_decode(ContextId cid, std::int32_t first_token,
       // An append that failed part way leaves slots behind; give them back.
       const int extra = _ctx->seq_len_of(cid) - pos;
       if (extra > 0) { _ctx->kv_rollback(cid, extra); }
-      failed = !no_space || out_ids.empty();
+      if (no_space && out_ids.empty()) { return false; }
+      failed = !no_space;
       break;
     }
     ++st.rounds;
@@ -17032,7 +17036,7 @@ MetalQwenModel::dflash_decode(ContextId cid, std::int32_t first_token,
                   _vstats.vp_vhead / (double)_vstats.vp_n, _vstats.vp_n);
     }
   }
-  return !failed;
+  return failed ? ctl.fail_execution() : true;
 }
 
 }  // namespace vpipe::genai

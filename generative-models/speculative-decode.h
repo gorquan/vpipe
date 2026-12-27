@@ -51,6 +51,10 @@ inline constexpr std::string_view kDrafterMtp     = "mtp";
 inline constexpr std::string_view kDrafterDFlash  = "dflash";
 inline constexpr std::string_view kDrafterDFlash2 = "dflash2";
 
+// SpecDecodeResult::extra. The request was handled but the context must
+// be discarded, even if no tokens reached the callback.
+inline constexpr std::string_view kExecutionFailed = "execution_failed";
+
 }  // namespace spec_decode
 
 // One speculative decode, from a prefilled context. `first_token` is the
@@ -103,7 +107,8 @@ public:
                               std::string* err) = 0;
   // Run one speculative decode. False when no drafter is usable or the
   // first round failed (nothing appended); the caller then decodes the
-  // ordinary way.
+  // ordinary way. A failed execution that cannot safely be retried is
+  // handled (true), with spec_decode::kExecutionFailed in out->extra.
   virtual bool generate(const SpecDecodeRequest& rq,
                         SpecDecodeResult* out) = 0;
 

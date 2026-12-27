@@ -646,6 +646,8 @@ MetalQwenModelExec::generate(const SpecDecodeRequest& rq,
   if (rq.on_tokens) { c.on_round = *rq.on_tokens; }
   c.hit_stop = &r.hit_stop;
   c.drafted = &r.drafted;
+  bool execution_failed = false;
+  c.execution_failed = &execution_failed;
   c.sampler = rq.sampler;
   c.prime = rq.prime;
   std::vector<std::int32_t> ids;
@@ -666,6 +668,12 @@ MetalQwenModelExec::generate(const SpecDecodeRequest& rq,
     r.accepted = acc;
   }
   r.produced = static_cast<int>(ids.size());
+  // False authorizes ordinary decode from the original anchor. Never
+  // authorize it after a failed submission or a partially kept reply.
+  if (!ok && (execution_failed || r.produced > 0)) {
+    bag::set_flag(r.extra, spec_decode::kExecutionFailed, true);
+    ok = true;
+  }
   if (out) { *out = std::move(r); }
   return ok;
 }

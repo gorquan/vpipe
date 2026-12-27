@@ -5206,6 +5206,7 @@ MetalQwenModel::mtp_decode_hc_(ContextId cid, std::int32_t first_token,
   std::int32_t anchor = first_token;
   long accepted = 0, rounds = 0, drafted = 0;
   bool terminate = false, failed = false;
+  bool no_space = false;
   int keep = 0;
   int folded = 0;                     // head rows this round's fold wrote
   std::vector<std::int32_t> vids, preds;
@@ -5345,6 +5346,7 @@ MetalQwenModel::mtp_decode_hc_(ContextId cid, std::int32_t first_token,
     HcRun vr;
     vr.verify = &hv;
     vr.resid = &vres;
+    vr.no_space = &no_space;
     vr.all_rows = true;
     vr.tail = [&](ComputeEncoder& enc) {
       for (int i = 0; i < nv; ++i) {
@@ -5553,6 +5555,7 @@ MetalQwenModel::mtp_decode_hc_(ContextId cid, std::int32_t first_token,
                   copy_rounds, copy_kept, copy_drafted));
     }
   }
+  if (failed && !no_space) { return ctl.fail_execution(); }
   return !failed || !out_ids.empty();
 }
 
@@ -5937,7 +5940,8 @@ MetalQwenModel::dflash_decode_hc_(ContextId cid, std::int32_t first_token,
     if (!vok || !draft_ok) {
       const int extra = _ctx->seq_len_of(cid) - pos;
       if (extra > 0) { _ctx->kv_rollback(cid, extra); }
-      failed = !draft_ok || !no_space || out_ids.empty();
+      if (draft_ok && no_space && out_ids.empty()) { return false; }
+      failed = !draft_ok || !no_space;
       break;
     }
     preds.assign(static_cast<const std::int32_t*>(picks.contents()),
@@ -6126,7 +6130,7 @@ MetalQwenModel::dflash_decode_hc_(ContextId cid, std::int32_t first_token,
       }
     }
   }
-  return !failed;
+  return failed ? ctl.fail_execution() : true;
 }
 
 }  // namespace vpipe::genai

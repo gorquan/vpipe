@@ -2695,6 +2695,7 @@ LoadedLanguageModel::spec_generate(
 {
   if (produced) { *produced = 0; }
   if (hit_stop) { *hit_stop = false; }
+  if (stats) { *stats = {}; }
   if (!valid() || !ctx.valid() || !_impl->exec || max_tokens <= 0) {
     return false;
   }
@@ -2726,7 +2727,11 @@ LoadedLanguageModel::spec_generate(
     return sx->generate(rq, &r);
   });
   _perf.set_value(static_cast<std::uint64_t>(r.produced));
-  if (r.produced > 0) {
+  // A failed submission can leave recurrent state unusable even after
+  // rolling the page count back. Protect callers that omit the counters.
+  if (bag::flag(r.extra, spec_decode::kExecutionFailed)) {
+    ctx = Context{};
+  } else if (r.produced > 0) {
     ctx._last_predicted = last_tok;
     if (ctx._rope_next_position >= 0) {
       ctx._rope_next_position += r.produced;
