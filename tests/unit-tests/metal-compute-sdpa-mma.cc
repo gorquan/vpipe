@@ -1338,6 +1338,27 @@ TEST(sdpa_mma, qwen_prefill_d256_vs_nax_split) {
   }
 }
 
+TEST(sdpa_mma, prefill_rejects_an_unavailable_encoder) {
+  Session sess;
+  auto* mc = get_mc_(sess);
+  if (!mc) { return; }
+  auto sdpa = mc->load_library("sdpa");
+  genai::PrefillGqaAttnSet set;
+  ASSERT_TRUE(set.load(sdpa, nullptr, nullptr, false));
+  genai::TuningReport rep;
+  set.prepare(mc, {256, 2, 1}, rep, false);
+  ASSERT_TRUE(set.ready());
+  ComputeEncoder absent;
+  genai::PrefillGqaAttnSet::Attn a;
+  SharedBuffer unused;
+  a.qt = a.kpool = a.vpool = a.out = a.page_table = &unused;
+  a.n = 32; a.page_tokens = 512; a.n_pages = 1;
+  EXPECT_FALSE(set.dispatch(absent, a));
+  EXPECT_FALSE(set.dispatch_member(absent, a, set.kernel_name(a.n)));
+  set.prepare(nullptr, {256, 2, 1}, rep, false);
+  EXPECT_FALSE(set.ready());
+}
+
 // PrefillGqaAttnSet's NAX members against its flash member over a real PAGED
 // pool: 192-token pages with a partial last page, lengths off the 64 grid, and
 // MID-CONTEXT prefill (q_offset > 0, so the gather copies the prefix too and
@@ -1608,11 +1629,10 @@ TEST(sdpa_mma, qwen_prefill_set_long_context) {
       for (int r = 0; r < 4; ++r) {
         bool ok = true;
         { ComputeEncoder enc = st.begin_compute();
-          if (member == nullptr) { set.dispatch(enc, a); }
+          if (member == nullptr) { ok = set.dispatch(enc, a); }
           else { ok = set.dispatch_member(enc, a, member); } }
         CommandStream::Fence f = st.commit();
-        f.wait();
-        if (!ok) { return -1.0; }
+        if (!f.valid() || !f.wait_ok() || !ok) { return -1.0; }
         if (r > 0) { ms.push_back(f.gpu_times().gpu_s * 1e3); }
       }
       std::sort(ms.begin(), ms.end());

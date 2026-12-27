@@ -4141,7 +4141,7 @@ MetalQwenModel::forward_hc_(ContextId cid, std::span<const std::int32_t> ids,
           pa.page_table = &_pgtab;
           pa.n = nd; pa.q_offset = q_offset; pa.page_tokens = page_tokens;
           pa.n_pages = n_pages; pa.scale = scale;
-          _prefill_set.dispatch(enc, pa);
+          if (!_prefill_set.dispatch(enc, pa)) { return {}; }
         } else if (r_s > 0) {
           const bool flash = _flash_attn && _fn_sdpa_paged_flash.valid() &&
                              nd >= 384;

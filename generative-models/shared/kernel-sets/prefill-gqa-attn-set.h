@@ -93,8 +93,10 @@ class PrefillGqaAttnSet {
 
   bool ready() const { return _ready; }
 
-  // THE UNIFIED ENTRANCE. Runs the winning member for a.n's regime.
-  void dispatch(metal_compute::ComputeEncoder& enc, const Attn& a) const;
+  // False if the selected kernel could not be encoded (including a failed
+  // NAX gather allocation). Its output must not be consumed in that case.
+  [[nodiscard]] bool dispatch(metal_compute::ComputeEncoder& enc,
+                              const Attn& a) const;
 
   // Run a NAMED member ("flash", "steel", "mma", "nax", "nax-split", ...),
   // for tests and diagnostics. False when that member is not available.
@@ -150,9 +152,9 @@ class PrefillGqaAttnSet {
   int _member[kRegimes] = {kFlash, kSteel, kSteel, kSteel};
 
   int regime_of(int n) const;
-  void encode_member(metal_compute::ComputeEncoder& enc, const Attn& a,
+  bool encode_member(metal_compute::ComputeEncoder& enc, const Attn& a,
                      int member) const;
-  void encode_nax(metal_compute::ComputeEncoder& enc, const Attn& a,
+  bool encode_nax(metal_compute::ComputeEncoder& enc, const Attn& a,
                   bool split) const;
   const metal_compute::ComputeFunction& nax_fn(bool split, bool align_q,
                                                bool align_k) const;

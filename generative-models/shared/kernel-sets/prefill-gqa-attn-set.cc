@@ -129,7 +129,7 @@ PrefillGqaAttnSet::nax_fn(bool split, bool align_q, bool align_k) const {
   return f;
 }
 
-void
+bool
 PrefillGqaAttnSet::encode_nax(metal_compute::ComputeEncoder& enc,
                               const Attn& a, bool split) const {
   const int D = _dims.D, Hq = _dims.Hq, Hkv = _dims.Hkv;
@@ -137,11 +137,13 @@ PrefillGqaAttnSet::encode_nax(metal_compute::ComputeEncoder& enc,
   const int kL = a.q_offset + a.n;
   // Strided K/V: the whole prefix plus this chunk, gathered from the pool.
   const std::size_t need = (std::size_t)Hkv * (std::size_t)kL * D * 2;
-  if (_mc != nullptr && (_kc.byte_size() < need || _vc.byte_size() < need)) {
-    _kc = _mc->make_shared_buffer(need);
-    _vc = _mc->make_shared_buffer(need);
-  }
-  if (_kc.byte_size() < need || _vc.byte_size() < need) { return; }
+  // load() probed the aligned specialization. This chunk may need another.
+  const auto& fn = nax_fn(split, n % kNaxBQ == 0, kL % kNaxBK == 0);
+  if (!_mc || !_fn_gather.valid() || !fn.valid()) { return false; }
+  if (_kc.byte_size() < need) { _kc = _mc->make_shared_buffer(need); }
+  if (_kc.byte_size() < need) { return false; }
+  if (_vc.byte_size() < need) { _vc = _mc->make_shared_buffer(need); }
+  if (_vc.byte_size() < need) { return false; }
   enc.set_function(_fn_gather);
   enc.set_buffer(0, *a.kpool);
   enc.set_buffer(1, *a.vpool);
@@ -177,7 +179,7 @@ PrefillGqaAttnSet::encode_nax(metal_compute::ComputeEncoder& enc,
     p.V_strides[i] = p.K_strides[i];
     p.O_strides[i] = p.Q_strides[i];
   }
-  enc.set_function(nax_fn(split, n % kNaxBQ == 0, kL % kNaxBK == 0));
+  enc.set_function(fn);
   enc.set_buffer(0, *a.qt);
   enc.set_buffer(1, _kc);
   enc.set_buffer(2, _vc);
@@ -185,14 +187,15 @@ PrefillGqaAttnSet::encode_nax(metal_compute::ComputeEncoder& enc,
   enc.set_constant(4, p);
   const unsigned wn = split ? 2u : 1u;
   enc.dispatch({32u * (unsigned)p.NQ, 4u * (unsigned)Hq, wn}, {32u, 4u, wn});
+  return enc.valid();
 }
 
-void
+bool
 PrefillGqaAttnSet::encode_member(metal_compute::ComputeEncoder& enc,
                                  const Attn& a, int member) const {
+  if (!enc.valid()) { return false; }
   if (member == kNax || member == kNaxSplit) {
-    encode_nax(enc, a, member == kNaxSplit);
-    return;
+    return encode_nax(enc, a, member == kNaxSplit);
   }
   const int D = _dims.D, Hq = _dims.Hq, Hkv = _dims.Hkv;
   // A key block must not leave its page; pages steel cannot walk take the
@@ -200,6 +203,7 @@ PrefillGqaAttnSet::encode_member(metal_compute::ComputeEncoder& enc,
   if (member == kSteel && a.page_tokens % steel_block(D) != 0) {
     member = _have[kFlash] ? kFlash : kQtile;
   }
+  if (!_fn[member].valid()) { return false; }
   enc.set_function(_fn[member]);
   enc.set_buffer(0, *a.qt);
   enc.set_buffer(1, *a.kpool);
@@ -235,13 +239,13 @@ PrefillGqaAttnSet::encode_member(metal_compute::ComputeEncoder& enc,
       enc.dispatch({32, Hqu, n}, {32, 1, 1});
       break;
   }
+  return enc.valid();
 }
 
-void
+bool
 PrefillGqaAttnSet::dispatch(metal_compute::ComputeEncoder& enc,
                             const Attn& a) const {
-  if (!_ready) { return; }
-  encode_member(enc, a, _member[regime_of(a.n)]);
+  return _ready && encode_member(enc, a, _member[regime_of(a.n)]);
 }
 
 bool
@@ -251,8 +255,7 @@ PrefillGqaAttnSet::dispatch_member(metal_compute::ComputeEncoder& enc,
   if (!_ready) { return false; }
   for (int m = 0; m < kMembers; ++m) {
     if (member == kName[m] && _have[m]) {
-      encode_member(enc, a, m);
-      return true;
+      return encode_member(enc, a, m);
     }
   }
   return false;
@@ -261,6 +264,7 @@ PrefillGqaAttnSet::dispatch_member(metal_compute::ComputeEncoder& enc,
 void
 PrefillGqaAttnSet::prepare(metal_compute::MetalCompute* mc, Dims dims,
                            TuningReport& rep, bool measure) {
+  _ready = false;
   _dims = dims;
   _mc = mc;
   for (int i = 0; i < kRegimes; ++i) {
@@ -383,7 +387,8 @@ PrefillGqaAttnSet::prepare(metal_compute::MetalCompute* mc, Dims dims,
   a.page_tokens = page_tokens;
 
   const auto t_all = std::chrono::steady_clock::now();
-  // One stream for every sample (autotune_time_on).
+  // Keep one queue for the probe. A skipped gather would otherwise look
+  // like a very fast attention kernel and win the session's tuning cache.
   metal_compute::CommandStream st = mc->make_command_stream();
   std::string detail;
   for (int ri = 0; ri < kRegimes; ++ri) {
@@ -419,15 +424,26 @@ PrefillGqaAttnSet::prepare(metal_compute::MetalCompute* mc, Dims dims,
     // O(n^2) prefill attention -> few reps suffice (the per-dispatch signal is
     // large); keep the probe wall-time bounded.
     const int reps = (n <= 1024) ? 3 : 1;        // O(n^2) -> 1 rep at large n
+    bool failed = false;
     auto bench = [&](int i) -> double {
+      if (failed) { return 0; }
       const int member = cand[(std::size_t)i];
-      return autotune_time_on(st, reps,
-                              [&](metal_compute::ComputeEncoder& enc) {
-        encode_member(enc, a, member);
-      });
+      note_autotune_sample();
+      const auto start = std::chrono::steady_clock::now();
+      {
+        auto enc = st.begin_compute();
+        for (int r = 0; r < reps; ++r) {
+          if (!encode_member(enc, a, member)) { failed = true; break; }
+        }
+      }
+      auto fence = st.commit();
+      if (!fence.valid() || !fence.wait_ok()) { failed = true; }
+      return failed ? 0 : std::chrono::duration<double>(
+          std::chrono::steady_clock::now() - start).count();
     };
     std::vector<double> us;
     const int w = autotune_vote((int)cand.size(), 2, reps, bench, &us);
+    if (failed) { return; }
     _member[ri] = cand[(std::size_t)w];
     if (!detail.empty()) { detail += "/"; }
     detail += std::string(kName[_member[ri]]) + "@" + std::to_string(n);

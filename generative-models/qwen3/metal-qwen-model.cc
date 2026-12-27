@@ -12146,7 +12146,7 @@ MetalQwenModel::forward_chunk_(ContextId cid, const SharedBuffer& x, int n,
           pa.page_table = &_pgtab;
           pa.n = n; pa.q_offset = q_offset; pa.page_tokens = page_tokens;
           pa.n_pages = n_pages; pa.scale = scale;
-          _prefill_set.dispatch(enc, pa);
+          if (!_prefill_set.dispatch(enc, pa)) { return {}; }
         } else if (steel_paged) {
           // MLX steel register-softmax flash, K/V staged from the paged pool
           // (serves fresh + mid-context; O written to at [Hq,n,D]).
