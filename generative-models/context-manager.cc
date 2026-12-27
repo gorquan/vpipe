@@ -10,7 +10,9 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <mutex>
+#include <new>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -55,10 +57,8 @@ struct ContextManager::Impl {
   // last page may be partial), so an inner page can be partial too --
   // gather_kv reads page_valid to slice the right amount per page.
   //
-  // tail_frozen == true means the next append on this context must
-  // allocate a fresh page even if the current tail page has slack.
-  // It's set by branch() on both the parent and every child so the
-  // shared tail page is never written to again.
+  // Remember the shared prefix even after a private append. Removing
+  // that append must not make the shared tail writable again.
   //
   // ssm_state / conv_state are sized to n_layers; only the slots
   // corresponding to linear-attention layers (Spec::is_linear_layer
@@ -68,21 +68,24 @@ struct ContextManager::Impl {
     vector<PageId>                          page_list;
     vector<int>                             page_valid;
     int                                     seq_len = 0;
-    bool                                    tail_frozen = false;
+    int                                     frozen_len = 0;
     // Grown contiguous SLIDING ring capacity for this context (tokens), 0 =
     // use the per-layer default c_cap. Set by ensure_sliding_capacity for a
     // one-shot single-pass prefill that exceeds the default bounded ring; all
     // sliding owning layers share it (same window+chunk). Global/full layers
-    // ignore it. Inherited by branches (copy_contig_kv_locked_).
+    // ignore it. Inherited by branches.
     int                                     sliding_cap = 0;
-    // Reusable branch pool (reserve_branches): private pages owned
-    // permanently by this context (refcount 1, never auto-freed until
-    // release()). append() draws from here -- via retained_cursor -- before
-    // the global free list, and rebranch() rewinds the cursor to 0 so the
-    // same physical pages are reused every scene. Empty for ordinary
-    // contexts (then append() falls through to the free list unchanged).
+    // A used reservation can become a descendant's prefix. Detach gives
+    // up such pages; the next rebranch restores the reservation.
     vector<PageId>                          retained;
+    size_t                                  reservation = 0;
     size_t                                  retained_cursor = 0;
+
+    bool retains(PageId p) const
+    {
+      return std::any_of(retained.begin(), retained.end(),
+                         [p](PageId r) { return p.v == r.v; });
+    }
     // metal backend SSM state, sized to n_layers, only linear layers
     // populated (the rest stay empty SharedBuffers). Deep-copied on
     // branch -- the kernel mutates these in place per context.
@@ -268,7 +271,7 @@ struct ContextManager::Impl {
   // the per-layer optional<array> vectors (the arrays are filled lazily by
   // the exec via set_contig_kv). Returns false on metal alloc failure.
   bool
-  init_contig_kv_locked_(Context* c)
+  init_contig_kv_locked_(Context* c, bool sliding_only = false)
   {
     if (!contig_enabled) {
       return true;
@@ -277,7 +280,8 @@ struct ContextManager::Impl {
       c->c_k.resize((size_t)spec.n_layers);
       c->c_v.resize((size_t)spec.n_layers);
       for (int L = 0; L < spec.n_layers; ++L) {
-        if (!contig_owns_(L)) {
+        if (!contig_owns_(L) ||
+            (sliding_only && c_kind[L] != LayerKind::Sliding)) {
           continue;
         }
         const size_t n = contig_bytes_(*c, L);
@@ -293,45 +297,34 @@ struct ContextManager::Impl {
     return true;
   }
 
-  // Deep-copy parent's contiguous K/V (the whole prefix) into `child`.
-  // metal: memcpy into child's own buffers (already alloc'd by
-  // init_contig_kv_locked_). MLX: copy the array handles (functional --
-  // immutable, the child's next concat replaces its own slot).
+  // A pooled child may have a different ring size from its new parent.
+  // Allocate every replacement before changing even one layer or stride.
+  bool
+  resize_sliding_locked_(Context& c, int cap)
+  {
+    if (c.sliding_cap == cap) { return true; }
+    Context next;
+    next.sliding_cap = cap;
+    if (!init_contig_kv_locked_(&next, true)) { return false; }
+    for (size_t l = 0; l < next.c_k.size(); ++l) {
+      if (next.c_k[l].empty()) { continue; }
+      c.c_k[l] = std::move(next.c_k[l]);
+      c.c_v[l] = std::move(next.c_v[l]);
+    }
+    c.sliding_cap = cap;
+    return true;
+  }
+
+  // Both sides have the same stride and complete pairs by this point.
   void
   copy_contig_kv_locked_(const Context& parent, Context* child)
   {
-    if (!contig_enabled) {
-      return;
-    }
-    if (metal_enabled()) {
-      // Inherit the parent's (possibly grown) sliding ring: if the child's
-      // buffers were sized to a different cap (default, or a prior reuse),
-      // reallocate the sliding owning layers to match before copying. Common
-      // case (both default, sliding_cap==0) skips this -- no realloc.
-      if (child->sliding_cap != parent.sliding_cap) {
-        child->sliding_cap = parent.sliding_cap;
-        for (int L = 0; L < spec.n_layers; ++L) {
-          if (!contig_owns_(L) || c_kind[(size_t)L] != LayerKind::Sliding) {
-            continue;
-          }
-          const size_t n = contig_bytes_(parent, L);
-          child->c_k[(size_t)L] = kv_buffer(mc, n);
-          child->c_v[(size_t)L] = kv_buffer(mc, n);
-        }
-      }
-      for (int L = 0; L < spec.n_layers; ++L) {
-        if (!contig_owns_(L)) {
-          continue;
-        }
-        if ((size_t)L < parent.c_k.size() && !parent.c_k[(size_t)L].empty()
-            && !child->c_k[(size_t)L].empty()) {
-          const size_t n = contig_bytes_(parent, L);
-          std::memcpy(child->c_k[(size_t)L].contents(),
-                      parent.c_k[(size_t)L].contents(), n);
-          std::memcpy(child->c_v[(size_t)L].contents(),
-                      parent.c_v[(size_t)L].contents(), n);
-        }
-      }
+    if (!contig_enabled || !metal_enabled()) { return; }
+    for (int L = 0; L < spec.n_layers; ++L) {
+      if (!contig_owns_(L)) { continue; }
+      const size_t n = contig_bytes_(parent, L);
+      std::memcpy(child->c_k[L].contents(), parent.c_k[L].contents(), n);
+      std::memcpy(child->c_v[L].contents(), parent.c_v[L].contents(), n);
     }
   }
 
@@ -360,22 +353,17 @@ struct ContextManager::Impl {
   bool
   ensure_metal_pool_capacity_locked_(uint32_t need)
   {
-    if (!metal_enabled() || m_kpool.empty()) {
-      return true;
-    }
-    if (need <= m_pool_capacity) {
-      return true;
-    }
+    if (!metal_enabled() || need <= m_pool_capacity) { return true; }
+    if (m_kpool.empty()) { return spec.n_layers == 0 || contig_enabled; }
+    if (!m_page_bytes) { return false; }
+    const size_t limit = std::min<size_t>(
+        spec.max_pages, mc->max_buffer_length() / m_page_bytes);
+    if (need > limit) { return false; }
     uint32_t new_cap = m_pool_capacity > 0 ? m_pool_capacity * 2 : 1;
     if (new_cap < need) {
       new_cap = need;
     }
-    if (new_cap > spec.max_pages) {
-      new_cap = spec.max_pages;
-    }
-    if (new_cap < need) {
-      return false;   // would exceed the hard cap
-    }
+    if (new_cap > limit) { new_cap = static_cast<uint32_t>(limit); }
     const size_t old_bytes =
         static_cast<size_t>(m_pool_capacity) * m_page_bytes;
     const size_t new_bytes = static_cast<size_t>(new_cap) * m_page_bytes;
@@ -383,11 +371,13 @@ struct ContextManager::Impl {
       if (!pool_owns_(L)) {
         continue;   // linear / sliding / shared layer: no paged K/V here
       }
-      metal_compute::SharedBuffer nk = kv_buffer(mc, new_bytes);
-      metal_compute::SharedBuffer nv = kv_buffer(mc, new_bytes);
-      if (nk.empty() || nv.empty()) {
-        return false;
-      }
+      // Earlier layers may already cover the request after a failed grow.
+      if (m_kpool[L].byte_size() >= new_bytes &&
+          m_vpool[L].byte_size() >= new_bytes) { continue; }
+      auto nk = kv_buffer(mc, new_bytes);
+      if (nk.empty()) { return false; }
+      auto nv = kv_buffer(mc, new_bytes);
+      if (nv.empty()) { return false; }
       if (old_bytes > 0) {
         std::memcpy(nk.contents(), m_kpool[L].contents(), old_bytes);
         std::memcpy(nv.contents(), m_vpool[L].contents(), old_bytes);
@@ -449,22 +439,33 @@ struct ContextManager::Impl {
     }
   }
 
-  PageId
-  allocate_page_locked_()
+  // A reservation must be writable on every layer before it is issued.
+  // The free list need not be sorted after other contexts were released.
+  bool
+  reserve_pages_locked_(size_t count)
   {
-    if (free_list.empty()) {
-      return PageId{};   // invalid
+    if (count > free_list.size()) { return false; }
+    if (count == 0 || !metal_enabled()) { return true; }
+    uint32_t need = 0;
+    for (size_t i = 0; i < count; ++i) {
+      need = std::max(need, free_list[free_list.size() - 1 - i].v + 1);
     }
+    return ensure_metal_pool_capacity_locked_(need);
+  }
+
+  PageId
+  claim_page_locked_()
+  {
     PageId p = free_list.back();
     free_list.pop_back();
     pages[p.v].refcount = 1;
-    // Metal pool grows to cover this page id (doubling). On failure the
-    // page is still claimed; kpool()/vpool() return a buffer that simply
-    // doesn't cover it, which the exec treats as a soft error.
-    if (metal_enabled()) {
-      ensure_metal_pool_capacity_locked_(static_cast<uint32_t>(p.v) + 1);
-    }
     return p;
+  }
+
+  PageId
+  allocate_page_locked_()
+  {
+    return reserve_pages_locked_(1) ? claim_page_locked_() : PageId{};
   }
 
   void
@@ -477,6 +478,98 @@ struct ContextManager::Impl {
     --ps.refcount;
     if (ps.refcount == 0) {
       free_list.push_back(p);
+    }
+  }
+
+  // With mu held, new map entries are private until the whole fork is
+  // ready. They own no shared page references yet.
+  struct Pending {
+    Impl& owner;
+    vector<ContextId> ids;
+
+    Pending(Impl& owner, int count) : owner(owner) { ids.reserve(count); }
+
+    Context* add(Context&& child)
+    {
+      ContextId id{owner.next_ctx_id + static_cast<uint32_t>(ids.size())};
+      if (!id.valid()) { return nullptr; }
+      auto [it, ok] = owner.contexts.try_emplace(id.v, std::move(child));
+      if (!ok) { return nullptr; }
+      ids.push_back(id);
+      return &it->second;
+    }
+
+    vector<ContextId> commit()
+    {
+      owner.next_ctx_id += static_cast<uint32_t>(ids.size());
+      return std::exchange(ids, {});
+    }
+
+    ~Pending()
+    {
+      for (ContextId id : ids) {
+        auto it = owner.contexts.find(id.v);
+        for (PageId p : it->second.retained) { owner.release_page_locked_(p); }
+        owner.contexts.erase(it);
+      }
+    }
+  };
+
+  bool
+  can_share_locked_(const Context& parent, int count) const
+  {
+    // A run-ahead in progress may still roll back, and slot zero may
+    // not contain the current recurrent state.
+    if (parent.gdn_ring_R != 1) { return false; }
+    const auto limit = std::numeric_limits<int>::max() - count;
+    if (contexts.size() <= static_cast<size_t>(limit)) { return true; }
+    for (PageId p : parent.page_list) {
+      if (pages[p.v].refcount > limit) { return false; }
+    }
+    return true;
+  }
+
+  // A visible reservation owns one reference in total, even though
+  // both vectors name it. Leave a shared reservation to its descendants.
+  void
+  detach_locked_(Context& c)
+  {
+    for (PageId p : c.page_list) {
+      if (!c.retains(p)) { release_page_locked_(p); }
+    }
+    std::erase_if(c.retained, [&](PageId p) {
+      if (pages[p.v].refcount == 1) { return false; }
+      release_page_locked_(p);
+      return true;
+    });
+    c.page_list.clear();
+    c.page_valid.clear();
+    c.retained_cursor = 0;
+    c.seq_len = c.frozen_len = 0;
+  }
+
+  // Account for private overflow pages that detach will return to the
+  // top of the free list. These are already backed, as are kept pages.
+  bool
+  can_reset_locked_(const Context& c)
+  {
+    size_t need = c.reservation;
+    for (PageId p : c.retained) {
+      if (pages[p.v].refcount == 1) { --need; }
+    }
+    if (need == 0) { return true; }
+    for (PageId p : c.page_list) {
+      if (pages[p.v].refcount != 1 || c.retains(p)) { continue; }
+      if (--need == 0) { return true; }
+    }
+    return reserve_pages_locked_(need);
+  }
+
+  void
+  fill_reservation_locked_(Context& c)
+  {
+    while (c.retained.size() < c.reservation) {
+      c.retained.push_back(claim_page_locked_());
     }
   }
 
@@ -724,24 +817,27 @@ ContextManager::spec() const noexcept
 
 ContextId
 ContextManager::acquire_root()
+try
 {
   lock_guard<mutex> lk(_impl->mu);
-  ContextId id{_impl->next_ctx_id++};
-  auto [it, _ok] = _impl->contexts.emplace(id.v, Impl::Context{});
-  if (_impl->metal_enabled()) {
-    if (!_impl->init_metal_state_locked_(&it->second)
-        || !_impl->init_contig_kv_locked_(&it->second)) {
-      _impl->contexts.erase(it);
-      if (session()) {
-        session()->warn(fmt(
-            "ContextManager::acquire_root: metal KV/state alloc failed"));
-      }
-      return ContextId{};
+  Impl::Context root;
+  if (!_impl->init_metal_state_locked_(&root) ||
+      !_impl->init_contig_kv_locked_(&root)) {
+    if (session()) {
+      session()->warn(fmt(
+          "ContextManager::acquire_root: metal KV/state alloc failed"));
     }
+    return {};
   }
-  (void)it;
+  ContextId id{_impl->next_ctx_id};
+  if (!id.valid() ||
+      !_impl->contexts.try_emplace(id.v, std::move(root)).second) {
+    return {};
+  }
+  ++_impl->next_ctx_id;
   return id;
 }
+catch (const std::bad_alloc&) { return {}; }
 
 ContextId
 ContextManager::branch(ContextId parent_id)
@@ -755,6 +851,7 @@ ContextManager::branch(ContextId parent_id)
 
 vector<ContextId>
 ContextManager::branch(ContextId parent_id, int n_branches)
+try
 {
   if (n_branches < 1) {
     return {};
@@ -770,56 +867,35 @@ ContextManager::branch(ContextId parent_id, int n_branches)
     return {};
   }
 
-  // Freeze parent's tail: any page already in parent's list (even a
-  // partial one) becomes immutable from this point on. Both the
-  // parent and every child must allocate a fresh page on their next
-  // append. No data copy needed -- the partial tail page is simply
-  // shared by refcount; gather_kv consults per-page n_valid so the
-  // partial slot count survives the share.
-  parent->tail_frozen = true;
-
-  vector<ContextId> out;
-  out.reserve(static_cast<size_t>(n_branches));
+  if (!_impl->can_share_locked_(*parent, n_branches)) { return {}; }
+  Impl::Pending batch(*_impl, n_branches);
   for (int b = 0; b < n_branches; ++b) {
     Impl::Context child;
-    child.seq_len     = parent->seq_len;
-    child.tail_frozen = !parent->page_list.empty();
-    child.page_list.reserve(parent->page_list.size());
-    child.page_valid.reserve(parent->page_valid.size());
-
-    // Share every page by bumping its refcount. The child's
-    // page_valid is a copy of the parent's at branch time.
-    for (size_t i = 0; i < parent->page_list.size(); ++i) {
-      const PageId p = parent->page_list[i];
-      _impl->pages[p.v].refcount += 1;
-      child.page_list.push_back(p);
-      child.page_valid.push_back(parent->page_valid[i]);
+    child.seq_len = child.frozen_len = parent->seq_len;
+    child.page_list = parent->page_list;
+    child.page_valid = parent->page_valid;
+    child.sliding_cap = parent->sliding_cap;
+    if (!_impl->init_metal_state_locked_(&child) ||
+        !_impl->init_contig_kv_locked_(&child)) {
+      return {};
     }
-
-    // Copy SSM recurrent state from parent into child for every
-    // linear-attention layer. Independent thereafter: subsequent
-    // forward passes update each context's slot in place.
-    if (_impl->metal_enabled()) {
-      // Allocate the child's OWN buffers (the kernel mutates them in
-      // place), then deep-copy the parent's running state into them.
-      _impl->init_metal_state_locked_(&child);
-      _impl->copy_metal_state_locked_(*parent, &child);
-    }
-    // Contiguous KV (both backends): deep-copy the whole prefix into the
-    // child (metal memcpy into fresh buffers; MLX array-handle copy). Owning
-    // layers only; shared layers carry nothing.
-    _impl->init_contig_kv_locked_(&child);
+    _impl->copy_metal_state_locked_(*parent, &child);
     _impl->copy_contig_kv_locked_(*parent, &child);
-
-    ContextId child_id{_impl->next_ctx_id++};
-    _impl->contexts.emplace(child_id.v, std::move(child));
-    out.push_back(child_id);
+    if (!batch.add(std::move(child))) { return {}; }
   }
-  return out;
+
+  // Only now share the pages, including an immutable partial tail.
+  for (PageId p : parent->page_list) {
+    _impl->pages[p.v].refcount += n_branches;
+  }
+  parent->frozen_len = parent->seq_len;
+  return batch.commit();
 }
+catch (const std::bad_alloc&) { return {}; }
 
 vector<ContextId>
 ContextManager::reserve_branches(int n, int pages_each)
+try
 {
   if (n < 1) {
     return {};
@@ -828,8 +904,7 @@ ContextManager::reserve_branches(int n, int pages_each)
     pages_each = 0;
   }
   lock_guard<mutex> lk(_impl->mu);
-  vector<ContextId> out;
-  out.reserve(static_cast<size_t>(n));
+  Impl::Pending batch(*_impl, n);
   for (int b = 0; b < n; ++b) {
     Impl::Context child;
     // Per-context SSM/conv + contiguous-KV buffers, allocated ONCE here and
@@ -845,22 +920,7 @@ ContextManager::reserve_branches(int n, int pages_each)
         break;
       }
     }
-    // Pre-allocate the branch's private pages; held permanently (refcount 1)
-    // and handed out by append() via retained_cursor.
-    child.retained.reserve(static_cast<size_t>(pages_each));
-    bool ok = true;
-    for (int i = 0; i < pages_each; ++i) {
-      PageId p = _impl->allocate_page_locked_();
-      if (!p.valid()) {
-        ok = false;
-        break;
-      }
-      child.retained.push_back(p);
-    }
-    if (!ok) {
-      for (PageId p : child.retained) {
-        _impl->release_page_locked_(p);
-      }
+    if (!_impl->reserve_pages_locked_(pages_each)) {
       if (session()) {
         session()->warn(fmt(
             "ContextManager::reserve_branches: page pool exhausted "
@@ -869,15 +929,20 @@ ContextManager::reserve_branches(int n, int pages_each)
       }
       break;
     }
-    ContextId child_id{_impl->next_ctx_id++};
-    _impl->contexts.emplace(child_id.v, std::move(child));
-    out.push_back(child_id);
+    child.reservation = pages_each;
+    child.retained.reserve(child.reservation);
+    auto* slot = batch.add(std::move(child));
+    if (!slot) { break; }
+    _impl->fill_reservation_locked_(*slot);
   }
-  return out;
+  // Unlike branch(), a reservation may return the completed subset.
+  return batch.commit();
 }
+catch (const std::bad_alloc&) { return {}; }
 
 bool
 ContextManager::rebranch(ContextId child_id, ContextId parent_id)
+try
 {
   lock_guard<mutex> lk(_impl->mu);
   auto* parent = _impl->find_locked_(parent_id);
@@ -891,75 +956,41 @@ ContextManager::rebranch(ContextId child_id, ContextId parent_id)
     return false;
   }
 
-  // Release the child's current NON-retained pages (last scene's shared
-  // parent pages + any overflow pages); keep the retained pool owned and
-  // rewind its cursor so the same physical pages are reused this scene.
-  const auto& retained = child->retained;
-  auto is_retained = [&](PageId p) {
-    for (PageId r : retained) {
-      if (r.v == p.v) { return true; }
-    }
+  if (parent == child || child->gdn_ring_R != 1 ||
+      !_impl->can_share_locked_(*parent, 1)) {
     return false;
-  };
-  for (PageId p : child->page_list) {
-    if (!is_retained(p)) {
-      _impl->release_page_locked_(p);
-    }
   }
-  child->page_list.clear();
-  child->page_valid.clear();
-  child->retained_cursor = 0;
-
-  // Freeze parent's tail and share its pages by refcount (as branch()).
-  parent->tail_frozen = true;
-  child->seq_len     = parent->seq_len;
-  child->tail_frozen = !parent->page_list.empty();
+  // Front-load every fallible step. On refusal the old child is still
+  // usable and a partial tail on the proposed parent stays writable.
   child->page_list.reserve(parent->page_list.size());
   child->page_valid.reserve(parent->page_valid.size());
-  for (size_t i = 0; i < parent->page_list.size(); ++i) {
-    const PageId p = parent->page_list[i];
-    _impl->pages[p.v].refcount += 1;
-    child->page_list.push_back(p);
-    child->page_valid.push_back(parent->page_valid[i]);
+  if (!_impl->can_reset_locked_(*child) ||
+      !_impl->resize_sliding_locked_(*child, parent->sliding_cap)) {
+    return false;
   }
 
-  // Deep-copy parent SSM/contig state into the child's EXISTING buffers
-  // (copy_*_locked_ memcpy in place -- no realloc).
-  if (_impl->metal_enabled()) {
-    _impl->copy_metal_state_locked_(*parent, child);
+  _impl->detach_locked_(*child);
+  _impl->fill_reservation_locked_(*child);
+  for (size_t i = 0; i < parent->page_list.size(); ++i) {
+    const PageId p = parent->page_list[i];
+    child->page_list.push_back(p);
+    child->page_valid.push_back(parent->page_valid[i]);
+    ++_impl->pages[p.v].refcount;
   }
+  parent->frozen_len = parent->seq_len;
+  child->seq_len = child->frozen_len = parent->seq_len;
+  _impl->copy_metal_state_locked_(*parent, child);
   _impl->copy_contig_kv_locked_(*parent, child);
   return true;
 }
+catch (const std::bad_alloc&) { return false; }
 
 void
 ContextManager::detach_branch(ContextId child_id)
 {
   lock_guard<mutex> lk(_impl->mu);
   auto* child = _impl->find_locked_(child_id);
-  if (!child) { return; }
-  // Release the child's non-retained pages (last scene's shared parent
-  // pages + any overflow); keep the retained pool owned + the buffers.
-  // Mirrors rebranch()'s reset half, minus the re-share. Once the shared
-  // pages drop their refcount here, the parent base context's own
-  // destruction frees them back to the pool.
-  const auto& retained = child->retained;
-  auto is_retained = [&](PageId p) {
-    for (PageId r : retained) {
-      if (r.v == p.v) { return true; }
-    }
-    return false;
-  };
-  for (PageId p : child->page_list) {
-    if (!is_retained(p)) {
-      _impl->release_page_locked_(p);
-    }
-  }
-  child->page_list.clear();
-  child->page_valid.clear();
-  child->retained_cursor = 0;
-  child->seq_len         = 0;
-  child->tail_frozen     = false;
+  if (child) { _impl->detach_locked_(*child); }
 }
 
 void
@@ -970,22 +1001,8 @@ ContextManager::release(ContextId id)
   if (it == _impl->contexts.end()) {
     return;
   }
-  const auto& retained = it->second.retained;
-  auto is_retained = [&](PageId p) {
-    for (PageId r : retained) {
-      if (r.v == p.v) { return true; }
-    }
-    return false;
-  };
-  // Release pages once each. A retained page may also sit in page_list (it
-  // was appended this scene) -- skip it here and free it via the retained
-  // loop so its refcount isn't dropped twice.
-  for (PageId p : it->second.page_list) {
-    if (!is_retained(p)) {
-      _impl->release_page_locked_(p);
-    }
-  }
-  for (PageId p : retained) {
+  _impl->detach_locked_(it->second);
+  for (PageId p : it->second.retained) {
     _impl->release_page_locked_(p);
   }
   _impl->contexts.erase(it);
@@ -993,6 +1010,7 @@ ContextManager::release(ContextId id)
 
 ContextManager::AppendSlot
 ContextManager::append(ContextId id, int n_tokens)
+try
 {
   lock_guard<mutex> lk(_impl->mu);
   auto* ctx = _impl->find_locked_(id);
@@ -1012,19 +1030,14 @@ ContextManager::append(ContextId id, int n_tokens)
   // a fresh one. We need a fresh page when:
   //   * there is no tail page yet (empty context), OR
   //   * the tail page is full (page_valid.back() == page_tokens), OR
-  //   * tail_frozen was set by a prior branch() so the shared tail
+  //   * a prior branch() froze the prefix so the shared tail
   //     page must not be mutated.
   const bool need_fresh =
       ctx->page_list.empty()
-      || ctx->tail_frozen
+      || ctx->seq_len == ctx->frozen_len
       || ctx->page_valid.back() >= page_tokens;
 
-  int cap;
-  if (need_fresh) {
-    cap = page_tokens;
-  } else {
-    cap = page_tokens - ctx->page_valid.back();
-  }
+  const int cap = need_fresh ? page_tokens : page_tokens - ctx->page_valid.back();
   if (n_tokens > cap) {
     if (session()) {
       session()->warn(fmt(
@@ -1036,6 +1049,13 @@ ContextManager::append(ContextId id, int n_tokens)
   }
 
   if (need_fresh) {
+    // Neither push may allocate after consuming a reservation or a page.
+    const auto n = ctx->page_list.size();
+    if (n == ctx->page_list.capacity() || n == ctx->page_valid.capacity()) {
+      const size_t next = std::min<size_t>(_impl->spec.max_pages, 2 * n + 1);
+      ctx->page_list.reserve(next);
+      ctx->page_valid.reserve(next);
+    }
     // Prefer this context's pre-reserved private pages (reserve_branches):
     // they're already allocated + owned, so reusing them avoids touching the
     // global free list. Only once the reservation is exhausted do we fall
@@ -1058,9 +1078,6 @@ ContextManager::append(ContextId id, int n_tokens)
     }
     ctx->page_list.push_back(fresh);
     ctx->page_valid.push_back(0);
-    // The fresh page belongs to THIS context; subsequent appends on
-    // this context can extend it until it fills.
-    ctx->tail_frozen = false;
   }
 
   AppendSlot slot;
@@ -1073,6 +1090,7 @@ ContextManager::append(ContextId id, int n_tokens)
   ctx->seq_len += n_tokens;
   return slot;
 }
+catch (const std::bad_alloc&) { return {}; }
 
 int
 ContextManager::seq_len_of(ContextId id) const
@@ -1133,7 +1151,7 @@ ContextManager::next_append_capacity(ContextId id) const
   }
   const int page_tokens = _impl->spec.page_tokens;
   if (ctx->page_list.empty()
-      || ctx->tail_frozen
+      || ctx->seq_len == ctx->frozen_len
       || ctx->page_valid.back() >= page_tokens) {
     return page_tokens;
   }
@@ -1518,6 +1536,7 @@ ContextManager::kv_rollback(ContextId id, int n)
   // a frozen (branch-shared) tail page -- the speculative append that needs
   // rolling back always wrote into this context's own fresh page, so a
   // rollback that would touch a shared page is a misuse, not run-ahead.
+  if (n > ctx->seq_len - ctx->frozen_len) { return -1; }
   int rem = n;
   while (rem > 0 && !ctx->page_list.empty()) {
     const int v = ctx->page_valid.back();
@@ -1525,9 +1544,6 @@ ContextManager::kv_rollback(ContextId id, int n)
       ctx->page_valid.back() = v - rem;
       rem = 0;
       break;
-    }
-    if (ctx->tail_frozen) {
-      return -1;                       // would empty a shared page
     }
     const PageId pg = ctx->page_list.back();
     ctx->page_list.pop_back();
@@ -1656,6 +1672,7 @@ ContextManager::kv_ring_cap(ContextId id, int layer) const
 
 bool
 ContextManager::ensure_sliding_capacity(ContextId id, int need)
+try
 {
   lock_guard<mutex> lk(_impl->mu);
   if (!_impl->contig_enabled || !_impl->metal_enabled()) {
@@ -1691,34 +1708,9 @@ ContextManager::ensure_sliding_capacity(ContextId id, int need)
   if (want <= cur) {
     return true;                               // ring already holds the prompt
   }
-  // Grow every sliding owning layer's K/V buffer to `want` tokens.
-  for (int L = 0; L < _impl->spec.n_layers; ++L) {
-    if (!_impl->contig_owns_(L)
-        || _impl->c_kind[(size_t)L] != LayerKind::Sliding) {
-      continue;
-    }
-    const int nkv = !_impl->c_nkv.empty() ? _impl->c_nkv[(size_t)L]
-                                          : _impl->spec.n_kv_heads;
-    // Physical stride = grown ring modulo + mirror tail. The tail is dropped
-    // once the ring reaches max_seq (then ring_cap == 0 -> linear, no mirror).
-    const int win = !_impl->c_win.empty() ? _impl->c_win[(size_t)L] : 0;
-    const int tail =
-        (win > 1 && want < _impl->spec.max_seq) ? (win - 1) : 0;
-    const size_t n = (size_t)nkv * (size_t)(want + tail)
-                     * (size_t)_impl->c_hd[(size_t)L] * 2;
-    auto k = kv_buffer(_impl->mc, n);
-    auto v = kv_buffer(_impl->mc, n);
-    if (k.empty() || v.empty()) {
-      return false;
-    }
-    std::memset(k.contents(), 0, n);
-    std::memset(v.contents(), 0, n);
-    ctx->c_k[(size_t)L] = std::move(k);
-    ctx->c_v[(size_t)L] = std::move(v);
-  }
-  ctx->sliding_cap = want;
-  return true;
+  return _impl->resize_sliding_locked_(*ctx, want);
 }
+catch (const std::bad_alloc&) { return false; }
 
 // ---- export / import ------------------------------------------------
 //
@@ -1888,7 +1880,6 @@ ContextManager::import_context(const ByteSource& in)
     c->page_valid.push_back(valid[i]);
   }
   c->seq_len = seq_len;
-  c->tail_frozen = false;
   const size_t pb = I.m_page_bytes;
   for (int L = 0; L < n_layers && ok; ++L) {
     if (!I.pool_owns_(L)) { continue; }

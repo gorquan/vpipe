@@ -237,7 +237,8 @@ public:
   // append; this avoids any K/V copy. The child inherits the
   // parent's seq_len and SSM recurrent state.
   //
-  // Returns an invalid ContextId on failure (parent not found).
+  // Returns an invalid ContextId on failure. Finish a run-ahead before
+  // forking: until then its recurrent state and prefix may still rewind.
   ContextId branch(ContextId parent);
 
   // Fork a parent into N children in one call. Each child is fully
@@ -248,8 +249,8 @@ public:
   // patterns where we want to share the vision K/V cache across
   // questions.
   //
-  // Returns an empty vector if `parent` is invalid or `n_branches`
-  // < 1.
+  // Returns all children or none. A failed fork leaves the parent's
+  // page references and writable tail unchanged.
   std::vector<ContextId> branch(ContextId parent, int n_branches);
 
   // ---- Reusable branch pool (pre-allocate once, rebranch per scene) ---
@@ -260,29 +261,26 @@ public:
   // two calls let it allocate ONCE and reuse the slots forever.
   //
   // reserve_branches mints `n` pooled child contexts: each gets its own
-  // SSM/conv + contiguous-KV buffers AND `pages_each` private pages, all
-  // held permanently (the pages stay owned across rebranch, so the page
-  // pool never churns as long as a branch's appended length stays within
-  // `pages_each`). The children start empty (seq_len 0, no shared prefix);
+  // SSM/conv + contiguous-KV buffers AND `pages_each` private pages.
+  // Rebranch keeps these pages while they remain private; if a further
+  // fork shares one, the next reset needs a replacement. The children
+  // start empty (seq_len 0, no shared prefix);
   // call rebranch to point one at a parent. Returns fewer than `n` (or
   // empty) if the page pool can't satisfy the reservation. The caller owns
   // the returned ids and must release() each when done.
   std::vector<ContextId> reserve_branches(int n, int pages_each);
 
-  // Reset a pooled `child` (from reserve_branches) to be a fresh branch of
-  // `parent`, REUSING the child's buffers + retained pages (no allocation):
-  // releases the child's current non-retained pages, re-shares the parent's
-  // pages by refcount, copies the parent's seq_len + SSM/contig state, and
-  // makes the retained private pages available again. Equivalent in effect
-  // to release(child)+branch(parent) but without freeing/reallocating the
-  // child's storage. Returns false if either id is invalid.
+  // Reset a pooled child to a fresh branch of parent. Reuse its buffers
+  // and private pages unless the sliding ring size changed or a descendant
+  // still needs one of those pages. Returns false without changing either
+  // context if the reset cannot be completed.
   bool rebranch(ContextId child, ContextId parent);
 
   // Detach a pooled `child` from whatever parent it was last rebranched
   // onto: release its current NON-retained pages (the shared parent
   // pages + any overflow pages) and reset it to the empty
-  // reserved-idle state (seq_len 0, retained cursor rewound), KEEPING
-  // its retained private pages + SSM/conv/contig buffers for the next
+  // reserved-idle state (seq_len 0, retained cursor rewound), keeping
+  // exclusively owned pages + SSM/conv/contig buffers for the next
   // rebranch. A streaming caller calls this before building the next
   // scene's base context so the pool stops pinning the PREVIOUS scene's
   // base-context pages -- otherwise that doubles peak page usage and can
@@ -514,7 +512,8 @@ public:
   // pure counter rewind -- used to discard a pdecode run-ahead's
   // speculative tail (a stop token's forward KV that the synchronous
   // loop would never have appended). Returns the new seq_len, or -1 on
-  // invalid id / non-contiguous layout / n past the start.
+  // invalid id / n past the start. A paged context can also rewind its
+  // private suffix, but a rewind into the frozen prefix fails atomically.
   int kv_rollback(ContextId id, int n);
 
   // Owning-or-source K/V buffer for `layer`. kv_k/kv_v follow
