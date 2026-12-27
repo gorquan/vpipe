@@ -11515,7 +11515,25 @@ MetalQwenModel::forward_chunk_(ContextId cid, const SharedBuffer& x, int n,
   ensure_decode_scratch_();   // also tunes the decode + prefill attention sets
   tune_prefill_set_(n);       // ... or, for head dim 128, here
   tune_mma_band_(n);          // and whether a tall GEMM goes in row bands
-  tune_gdn_ndv_(n);           // and the DeltaNet step's dv rows a simdgroup
+
+  // A taps-only forward ends at its deepest tap. Use the same visit range
+  // for the scratch, streamed reads and layer loop: even a hybrid stack
+  // can have a window with only full attention.
+  const int L_begin = win != nullptr ? win->begin : 0;
+  const int n_vis = c.n_visits();
+  const int window_end = win != nullptr ? std::min(win->end, n_vis) : n_vis;
+  const bool stop_here = stop_after_layer >= 0 && stop_after_layer < window_end;
+  const int L_end = stop_here ? stop_after_layer + 1 : window_end;
+  const bool last_window = window_end == n_vis || stop_here;
+  bool has_gdn = false;
+  for (int V = L_begin; V < L_end; ++V) {
+    if (!c.layer_is_full(c.visit_layer(V))) {
+      has_gdn = true;
+      break;
+    }
+  }
+  if (has_gdn) { tune_gdn_ndv_(n); }
+
   // The int8 split's width, for prefill shapes an earlier chunk recorded.
   // HERE because it runs its own command streams and so needs no encoder
   // open, and because a decode step (n == 1) never reaches the i8 gate --
@@ -11550,14 +11568,6 @@ MetalQwenModel::forward_chunk_(ContextId cid, const SharedBuffer& x, int n,
       win->reserved = true;
     }
   }
-  // The layers this call runs, and whether it is the sequence's last
-  // window -- only that one finishes the pass (final norm, head, pulls).
-  const int L_begin = win != nullptr ? win->begin : 0;
-  const int n_vis = c.n_visits();
-  const int L_end = win != nullptr ? std::min(win->end, n_vis) : n_vis;
-  const bool last_window =
-      win == nullptr || L_end >= n_vis ||
-      (stop_after_layer >= 0 && L_end > stop_after_layer);
   const int page_tokens = _ctx->page_tokens();
   const int n_pages =
       _ctx->fill_page_table(cid, static_cast<std::int32_t*>(_pgtab.contents()));
@@ -11581,16 +11591,20 @@ MetalQwenModel::forward_chunk_(ContextId cid, const SharedBuffer& x, int n,
   SharedBuffer kt = buf((std::size_t)n * kd), vt = buf((std::size_t)n * kd);
   SharedBuffer at = buf((std::size_t)n * qd), att = buf((std::size_t)n * qd),
                ao = buf((std::size_t)n * H);
-  // mixqkv holds the FUSED in_proj output [n, Cd+vald+2*Hv] (qkv|z|a|b).
-  SharedBuffer mixqkv = buf((std::size_t)n * (Cd + vald + 2 * Hv));
-  SharedBuffer zbuf = buf((std::size_t)n * vald);
-  SharedBuffer abuf = buf((std::size_t)n * Hv), bbuf = buf((std::size_t)n * Hv);
-  SharedBuffer convout = buf((std::size_t)n * Cd);
-  SharedBuffer gq = buf((std::size_t)n * keyd), gk = buf((std::size_t)n * keyd),
-               gv = buf((std::size_t)n * vald);
-  SharedBuffer gbuf = _mc->make_shared_buffer((std::size_t)n * Hv * 4);
-  SharedBuffer betabuf = _mc->make_shared_buffer((std::size_t)n * Hv * 4);
-  SharedBuffer ygdn = buf((std::size_t)n * vald), normout = buf((std::size_t)n * vald);
+  // The GDN layers share one set of buffers. Conv1d writes q|k|v directly
+  // into convout; the norm and recurrent step bind offsets into it.
+  SharedBuffer mixqkv, zbuf, abuf, bbuf, convout, gbuf, betabuf, ygdn, normout;
+  if (has_gdn) {
+    mixqkv = buf((std::size_t)n * (Cd + vald + 2 * Hv));   // qkv|z|a|b
+    zbuf = buf((std::size_t)n * vald);
+    abuf = buf((std::size_t)n * Hv);
+    bbuf = buf((std::size_t)n * Hv);
+    convout = buf((std::size_t)n * Cd);
+    gbuf = _mc->make_shared_buffer((std::size_t)n * Hv * 4);
+    betabuf = _mc->make_shared_buffer((std::size_t)n * Hv * 4);
+    ygdn = buf((std::size_t)n * vald);
+    normout = buf((std::size_t)n * vald);
+  }
   SharedBuffer sg = buf((std::size_t)n * ffn);
   SharedBuffer logits = buf((std::size_t)c.vocab);
   // MoE prefill scratch (on-GPU routing, "pair-batched": npair = n*top_k
@@ -11981,11 +11995,8 @@ MetalQwenModel::forward_chunk_(ContextId cid, const SharedBuffer& x, int n,
     // caller builds its group itself, so windows take the old branch.
     const bool raw_stream = _rs != nullptr && _rs->streaming && win == nullptr;
     if (raw_stream) {
-      // Taps-only forwards stop at their deepest tap: that is where the
-      // next streamed read wraps to this prefill's successor.
-      _rs->begin_forward(stop_after_layer >= 0
-                             ? std::min(L_end, stop_after_layer + 1)
-                             : L_end);
+      // Wrap the next streamed read at the last visit this pass will run.
+      _rs->begin_forward(L_end);
     }
     for (int V = L_begin; V < L_end; ++V) {
       const int L = c.visit_layer(V);
@@ -12651,12 +12662,6 @@ MetalQwenModel::forward_chunk_(ContextId cid, const SharedBuffer& x, int n,
           enc.dispatch({(unsigned)count, 1, 1}, {256, 1, 1});
         }
       }
-      // Taps-only early exit: once the deepest requested tap layer is captured,
-      // the remaining layers (and their KV) are never read -- skip them. Used by
-      // the diffusion conditioner (flux2 taps {9,18,27} of a 36-layer encoder ->
-      // skips the trailing 9 layers, ~25%). No-op (stop_after_layer < 0) for the
-      // LM path, which needs the final norm + lm_head.
-      if (stop_after_layer >= 0 && V >= stop_after_layer) { break; }
     }
     if (raw_stream && !_rs->finish(stream, enc)) { return {}; }
 

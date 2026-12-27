@@ -44,6 +44,15 @@ env_(const char* k)
   return v != nullptr ? std::string(v) : std::string();
 }
 
+// Fused qkv|z|a|b, separate z/a/b, convout (q|k|v), recurrent output
+// and normalized output, plus two float gates.
+std::size_t
+gdn_row_bytes_(const MetalQwenModel::Config& c)
+{
+  return 2 * (2 * c.gdn_conv_dim + 4 * c.value_dim() + 4 * c.gdn_v_heads) +
+         8 * c.gdn_v_heads;
+}
+
 }  // namespace
 
 // THE PLAN'S FIGURE FOR A LANGUAGE MODEL'S RUN, against what it allocates:
@@ -163,6 +172,94 @@ TEST(lm_run_memory, a_prefill_allocates_what_the_plan_books)
   ::unsetenv("VPIPE_QWEN_GQA_AUTOTUNE");
   ::unsetenv("VPIPE_QWEN_PREFILL_AUTOTUNE");
   ::unsetenv("VPIPE_GEMMA_ATTN_AUTOTUNE");
+}
+
+// Hold the KV capacity fixed and grow just the prompt. The difference
+// cancels the decode buffers and each visit's persistent recurrent state.
+TEST(lm_run_memory, qwen_prefill_shares_one_gdn_workspace)
+{
+  using Qwen = MetalQwenModel;
+  Qwen::Config c;
+  c.n_layers = 4;
+  c.max_seq = 8192;
+  c.full_attn_interval = 4;
+  c.gdn_v_heads = 48;
+  c.gdn_conv_dim = 2 * c.key_dim() + c.value_dim();
+  for (bool one_pass : {false, true}) {
+    const int n = one_pass ? 8192 : 512;
+    auto growth = [&](const Qwen::Config& cfg) {
+      auto bytes = [&](int rows) {
+        return Qwen::run_bytes(cfg, 8192, 1, one_pass, false, false, rows);
+      };
+      return bytes(n) - bytes(128);
+    };
+    Qwen::Config full = c;
+    full.dense = true;
+    const std::size_t base = growth(full);
+    // Pure attention keeps the config's default GDN dimensions. They
+    // must not add any per-row scratch, whatever those dimensions are.
+    full.gdn_k_heads = full.gdn_v_heads = full.gdn_conv_dim = 0;
+    EXPECT_TRUE(growth(full) == base);
+    const std::size_t extra = (n - 128) * gdn_row_bytes_(c);
+    EXPECT_TRUE(growth(c) == base + extra);
+    // Looped models can visit just the full layer or reuse a linear one.
+    Qwen::Config loop = c;
+    loop.visits = {3, 3};
+    EXPECT_TRUE(growth(loop) == base);
+    loop.visits = {3, 0, 0, 3};
+    EXPECT_TRUE(growth(loop) == base + extra);
+  }
+}
+
+// VPIPE_QWEN35_TEST_MODEL_PATH: run a full-attention visit followed by
+// two visits to the same GDN layer. A single tap at each depth keeps
+// the output size fixed while changing which visits actually run.
+TEST(lm_run_memory, qwen_prefill_only_allocates_gdn_for_visited_layers)
+{
+  const std::string dir = env_("VPIPE_QWEN35_TEST_MODEL_PATH");
+  if (dir.empty()) { return; }
+  Session sess;
+  auto* mc = sess.metal_compute();
+  ModelLoader loader(&sess);
+  const auto cfg = loader.load_config(dir);
+  ASSERT_TRUE(mc != nullptr && cfg.has_value());
+  if (!mc || !cfg) { return; }
+  auto c = MetalQwenModel::config_from(*cfg);
+  if (c.dense || c.is_moe() || c.hc() || c.full_attn_interval < 2 ||
+      c.full_attn_interval > c.n_layers) { return; }
+  c.n_layers = c.full_attn_interval;   // load just through the first full layer
+  c.visits = {c.n_layers - 1, 0, 0};
+  c.backbone_only = true;
+  c.autotune = false;
+  c.page_tokens = 512;
+  c.max_pages = 1;
+  auto m = MetalQwenModel::load(dir, mc, c);
+  const int n = 32;
+  auto x = mc->make_shared_buffer((std::size_t)n * c.hidden * 2);
+  ASSERT_TRUE(m && !x.empty());
+  if (!m || x.empty()) { return; }
+  using metal_compute::shared_buffer_memory_stats;
+  auto sample = [&](int last) {
+    std::fill_n(static_cast<std::uint16_t*>(x.contents()), n * c.hidden, 0);
+    // Count allocations up to the first visit, before any layer's GEMMs.
+    const auto before = shared_buffer_memory_stats().total_bytes;
+    int visits = 0;
+    std::size_t bytes = 0;
+    m->set_visit_hook([&](auto&, int v, const auto&, std::size_t, int, int) {
+      if (v == 0) { bytes = shared_buffer_memory_stats().total_bytes - before; }
+      ++visits;
+    });
+    auto tap = m->forward_embeddings_taps(m->root_context(), x, n, {last});
+    m->set_visit_hook({});
+    EXPECT_TRUE(!tap.empty() && visits == last + 1 && bytes > 0);
+    return bytes;
+  };
+  sample(2);   // warm persistent scratch and KV; all four calls fit one page
+  const auto two = sample(2);
+  const auto one = sample(1);
+  const auto none = sample(0);
+  EXPECT_TRUE(two == one);
+  EXPECT_TRUE(one == none + n * gdn_row_bytes_(c));
 }
 
 // A Mixture-of-Experts model sizes its routed-expert cache beside the plan

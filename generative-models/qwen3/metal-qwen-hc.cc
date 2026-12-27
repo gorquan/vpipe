@@ -1215,15 +1215,18 @@ MetalQwenModel::run_bytes(const Config& c, std::int64_t kv_tokens,
       one_pass ? prompt
                : std::min<std::int64_t>(prompt, prefill_piece_()));
   const std::size_t H = c.hidden, D = c.head_dim, qd = c.qd(), kd = c.kd();
-  const std::size_t keyd = c.key_dim(), vald = c.value_dim();
+  const std::size_t vald = c.value_dim();
   const std::size_t Hv = c.gdn_v_heads, ffn = c.ffn_inner;
   const std::size_t Nfq = 2 * qd + 2 * kd, Nf = Cd + vald + 2 * Hv;
   // forward_chunk_'s buffers, two bytes an element but the f32 / int32
   // ones (e4)
   std::size_t e2 = 0, e4 = 0;
   e2 += n * (H + Nfq + 2 * kd + 2 * qd + qd + 2 * kd + 2 * qd + H) + 32 * D;
-  e2 += n * (Nf + vald + 2 * Hv + Cd + 2 * keyd + vald + 2 * vald);
-  e4 += n * 2 * Hv;
+  if (linear != 0) {
+    // One GDN workspace per piece. Q, K and V are views into convout (Cd).
+    e2 += n * (Nf + 3 * vald + 2 * Hv + Cd);
+    e4 += n * 2 * Hv;
+  }
   e2 += n * ffn + (std::size_t)c.vocab;            // sg, the logits row
   if (plain_mlp) { e2 += n * ffn; }                // its MLP's up
   if (matrix_cores) {
