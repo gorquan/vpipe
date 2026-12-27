@@ -22,7 +22,8 @@ CommandStream::CommandStream(MTL::CommandQueue* queue) noexcept
 
 CommandStream::CommandStream(CommandStream&& o) noexcept
   : _queue(std::exchange(o._queue, nullptr)),
-    _cb(std::exchange(o._cb, nullptr))
+    _cb(std::exchange(o._cb, nullptr)),
+    _fail(std::move(o._fail))
 {
 }
 
@@ -40,6 +41,7 @@ CommandStream::operator=(CommandStream&& o) noexcept
   }
   _queue = std::exchange(o._queue, nullptr);
   _cb    = std::exchange(o._cb, nullptr);
+  _fail  = std::move(o._fail);
   return *this;
 }
 
@@ -210,6 +212,17 @@ CommandStream::split_encoder_(ComputeEncoder& enc)
 {
   const DispatchType dt = enc._dt;
   enc.end();                       // endEncoding + release enc._enc
+  enc._cb = nullptr;
+  // Keep a buffer the caller can fence even if creating the successor
+  // fails. Waiting here could block a GPU/host handshake on this thread.
+  auto* previous = std::exchange(_cb, nullptr);
+  NS::SharedPtr<MTL::CommandBuffer> next;
+  ComputeEncoder fresh = begin_compute(dt);
+  next = NS::TransferPtr(std::exchange(_cb, previous));
+  if (!fresh.valid()) {
+    note_encode_failure_("could not reopen the split compute encoder");
+    return;
+  }
   if (_cb != nullptr) {
     // NOBODY WAITS ON THIS BUFFER, so nothing else is in a position to
     // notice it fail. Latch the failure from a completion handler and
@@ -249,9 +262,9 @@ CommandStream::split_encoder_(ComputeEncoder& enc)
     _cb->addCompletedHandler(note);
     _cb->commit();                 // fire-and-forget; the latch reports
     _cb->release();
-    _cb = nullptr;
   }
-  ComputeEncoder fresh = begin_compute(dt);   // opens a new cb + configures it
+  _cb = next.get();
+  next.detach();
   enc._enc = fresh._enc;
   enc._cb  = fresh._cb;
   fresh._enc = nullptr;            // keep fresh's dtor from ending our encoder

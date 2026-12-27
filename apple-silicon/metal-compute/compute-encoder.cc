@@ -142,6 +142,10 @@ ComputeEncoder::reencode_(DispatchType dt)
   }
   _enc = e;
   pool->release();
+  if (_enc == nullptr) {
+    fail("could not change the compute encoder dispatch type");
+    return;
+  }
   // The retired encoder took the pending op's bindings with it. A scope
   // boundary is not deferrable (see the header), so re-bind them here.
   replay_pending_();
@@ -219,6 +223,13 @@ ComputeEncoder::end()
 }
 
 void
+ComputeEncoder::fail(const char* reason)
+{
+  end();
+  if (_stream != nullptr) { _stream->note_encode_failure_(reason); }
+}
+
+void
 ComputeEncoder::set_function(const ComputeFunction& fn)
 {
   if (_enc == nullptr) {
@@ -257,6 +268,7 @@ ComputeEncoder::set_function(const ComputeFunction& fn)
       _since_split >= _split_every && !_state_dirty) {
     _stream->split_encoder_(*this);
     _since_split = 0;
+    if (_enc == nullptr) { return; }
   }
   _enc->setComputePipelineState(fn.mtl_pso());
   _pending_pso = fn.mtl_pso();

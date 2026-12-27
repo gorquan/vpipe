@@ -237,6 +237,64 @@ TEST(metal_compute_stream, stream_move_transfers_open_buffer) {
   EXPECT_TRUE(f.completed());
 }
 
+TEST(metal_compute_stream, moving_a_stream_preserves_its_failure) {
+  Session sess;
+  auto* mc = get_mc_(sess);
+  if (!mc) { return; }
+  auto src = mc->make_command_stream();
+  src.begin_compute().end();
+  src.note_encode_failure_("first failure");
+  CommandStream moved(std::move(src));
+  auto first = moved.commit();
+  std::string why;
+  EXPECT_TRUE(first.valid() && !first.wait_ok(&why));
+  EXPECT_TRUE(why == "first failure");
+
+  auto dest = mc->make_command_stream();
+  dest.note_encode_failure_("old queue");
+  moved.begin_compute().end();
+  dest = std::move(moved);
+  auto second = dest.commit();
+  why.clear();
+  EXPECT_TRUE(second.valid() && !second.wait_ok(&why));
+  EXPECT_TRUE(why == "first failure");
+}
+
+TEST(metal_compute_stream, replacing_a_failed_queue_keeps_old_fences_failed) {
+  Session sess;
+  auto* mc = get_mc_(sess);
+  if (!mc) { return; }
+  auto stream = mc->make_command_stream();
+  stream.begin_compute().end();
+  stream.note_encode_failure_("incomplete dispatch");
+  auto old = stream.commit();
+  ASSERT_TRUE(old.valid() && !old.wait_ok());
+  stream = mc->make_command_stream();
+  stream.begin_compute().end();
+  auto retry = stream.commit();
+  EXPECT_TRUE(retry.valid() && retry.wait_ok());
+  EXPECT_FALSE(old.wait_ok());
+}
+
+TEST(metal_compute_stream, failed_encoder_cannot_be_reopened_as_clean) {
+  Session sess;
+  auto* mc = get_mc_(sess);
+  if (!mc) { return; }
+  auto stream = mc->make_command_stream();
+  auto enc = stream.begin_compute();
+  ASSERT_TRUE(enc.valid());
+  ASSERT_TRUE(CommandStream::commit_and_reopen(enc));
+  enc.fail("missing workspace");
+  EXPECT_FALSE(enc.valid());
+  EXPECT_FALSE(CommandStream::commit_and_reopen(enc));
+  EXPECT_FALSE(CommandStream::sync_and_reopen(enc));
+  std::string reason;
+  auto fence = stream.commit();
+  ASSERT_TRUE(fence.valid());
+  EXPECT_FALSE(fence.wait_ok(&reason));
+  EXPECT_TRUE(reason == "missing workspace");
+}
+
 // The auto command-buffer split (armed by CommandStream::begin_compute at 50
 // dispatches) ENDS the MTL encoder and opens a fresh one, and encoder state
 // does NOT carry across that boundary. So the split may only fire at a CLEAN op

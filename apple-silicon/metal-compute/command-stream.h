@@ -220,16 +220,21 @@ public:
   // (which weights to load next) can read what the GPU just wrote. Call it
   // at a clean op boundary. Composes end / commit / wait_ok / begin_compute,
   // inline. False, with nothing committed, on an encoder with no stream or
-  // inside a concurrent_scope; else Fence::wait_ok's answer (`why` set).
+  // inside a concurrent_scope. Requires both completion and a new encoder.
   static bool sync_and_reopen(ComputeEncoder& enc, std::string* why = nullptr)
   {
     CommandStream* s = enc._stream;
-    if (s == nullptr || enc._scope_depth != 0) { return false; }
+    if (s == nullptr || enc._scope_depth != 0 || !enc.valid()) { return false; }
     const DispatchType dt = enc._dt;
     enc.end();
-    const bool ok = s->commit().wait_ok(why);
+    auto fence = s->commit();
+    const bool ok = fence.valid() && fence.wait_ok(why);
     enc = s->begin_compute(dt);
-    return ok;
+    if (!ok || !enc.valid()) {
+      enc.fail("failed to synchronize and reopen a compute encoder");
+      return false;
+    }
+    return true;
   }
 
   // The same WITHOUT the wait: commit what `enc` has encoded so far and
@@ -241,12 +246,10 @@ public:
   static bool commit_and_reopen(ComputeEncoder& enc)
   {
     CommandStream* s = enc._stream;
-    if (s == nullptr || enc._scope_depth != 0) { return false; }
-    const DispatchType dt = enc._dt;
-    enc.end();
-    (void)s->commit();
-    enc = s->begin_compute(dt);
-    return true;
+    if (s == nullptr || enc._scope_depth != 0 || !enc.valid()) { return false; }
+    s->split_encoder_(enc);
+    enc._since_split = 0;
+    return enc.valid();
   }
 
   MTL::CommandQueue* mtl_queue() const noexcept { return _queue; }

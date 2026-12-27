@@ -204,6 +204,10 @@ public:
   // didn't; calling end() twice is harmless.
   void end();
 
+  // Abort encoding a required operation. Further dispatches are inert and
+  // the owning stream's next fence will report failure.
+  void fail(const char* reason);
+
   MTL::ComputeCommandEncoder* mtl_encoder() const noexcept
   {
     return _enc;
