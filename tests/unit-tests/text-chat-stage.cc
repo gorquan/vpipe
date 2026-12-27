@@ -2440,6 +2440,53 @@ TEST(text_chat_stage, metal_chat_conversation_kept_saved_read_back) {
   std::filesystem::remove_all(dir);
 }
 
+// Restoring before checking the prefix also produces a "new" turn on
+// a miss, but leaves the long conversation's pool on the warm model.
+TEST(text_chat_stage, metal_chat_checks_disk_prefix_before_growing_kv) {
+  const char* path = std::getenv("VPIPE_QWEN35_TEST_MODEL_PATH");
+  if (!path || !*path) { return; }
+  Session sess;
+  sess.set_ui_delegate(std::make_unique<SilentUi>());
+  auto* mgr = sess.generative_model_manager();
+  namespace fs = std::filesystem;
+  const auto dir = fs::temp_directory_path()
+      / ("vpipe-prefix-" + std::to_string(::getpid()));
+  fs::remove_all(dir);
+  auto turn = [&](const vector<string>& msgs, const string& key) {
+    return run_conversation_turn_(sess, path,
+                                  conv_beat_(msgs, key, dir.string()));
+  };
+  string text;
+  for (int i = 0; i < 512; ++i) { text += " blue"; }
+  vector<string> msgs = {msg_("user", text + ". Reply with one word.")};
+  const auto first = turn(msgs, "original");
+  const auto long_kv = mgr->warm_kv_bytes();
+  mgr->clear_declarations();
+  mgr->declare_weights("/nonexistent/another-model", 1 << 20);
+  EXPECT_TRUE(mgr->release_warm_unclaimed() == 1);
+  mgr->clear_declarations();
+  // Try the same file twice: an edit, then a genuine continuation.
+  fs::create_hard_link(dir / "original.vctx", dir / "edited.vctx");
+  msgs.push_back(msg_("assistant", field_(first, "text")));
+  msgs.push_back(msg_("user", "Say it again."));
+  auto edited = msgs;
+  edited[0] = msg_("user", "What color is grass?");
+  const auto miss = turn(edited, "edited");
+  EXPECT_TRUE(field_(miss, "restored") == "new");
+  EXPECT_TRUE(int_field_(miss, "reused") == 0);
+  EXPECT_TRUE(!fs::exists(dir / "edited.vctx"));
+  const auto short_kv = mgr->warm_kv_bytes();
+  EXPECT_TRUE(short_kv > 0 && short_kv < long_kv);
+  EXPECT_TRUE(sess.drop_chat_context("edited").code == 0);
+
+  const auto hit = turn(msgs, "original");
+  EXPECT_TRUE(field_(hit, "restored") == "disk");
+  EXPECT_TRUE(int_field_(hit, "reused") >= int_field_(first, "prefilled"));
+  EXPECT_TRUE(!fs::exists(dir / "original.vctx"));
+  EXPECT_TRUE(sess.drop_chat_context("original").code == 0);
+  fs::remove_all(dir);
+}
+
 TEST(text_chat_stage, metal_chat_conversation_calls_the_host_tools) {
   const char* path = std::getenv("VPIPE_QWEN35_TEST_MODEL_PATH");
   if (!path || !*path) { return; }

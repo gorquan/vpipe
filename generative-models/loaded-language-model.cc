@@ -1625,6 +1625,15 @@ LoadedLanguageModel::Context
 LoadedLanguageModel::load_context(const std::string& path, std::string* meta,
                                   std::string* err)
 {
+  return load_context_if(path, {}, meta, err);
+}
+
+LoadedLanguageModel::Context
+LoadedLanguageModel::load_context_if(
+    const std::string& path,
+    const std::function<bool(std::string_view)>& accept,
+    std::string* meta, std::string* err)
+{
   auto fail = [&](std::string why) {
     if (err != nullptr) { *err = std::move(why); }
     return Context{};
@@ -1671,6 +1680,7 @@ LoadedLanguageModel::load_context(const std::string& path, std::string* meta,
   std::string m;
   get_str(m, kMaxMeta);
   if (!ok) { return fail(fmt("{} is cut short", path)()); }
+  if (accept && !accept(m)) { return fail({}); }
   Context c = make_context();
   if (!c.valid()) { return fail("no context could be made"); }
   ok = dispatch_(_impl->runtime, [&] {

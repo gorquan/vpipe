@@ -336,6 +336,13 @@ public:
   // *meta. Invalid (with *err) when it cannot be.
   Context load_context(const std::string& path, std::string* meta,
                        std::string* err = nullptr);
+  // Host-only: check the metadata on the same open file before creating
+  // a context or reading its K/V. A rejected prefix is a cache miss:
+  // return an invalid context with an empty error and leave *meta alone.
+  __attribute__((visibility("hidden"))) Context
+  load_context_if(const std::string& path,
+                  const std::function<bool(std::string_view)>& accept,
+                  std::string* meta, std::string* err = nullptr);
 
   // Branch a parent context into an independent sibling. The
   // parent's partial tail page (if any) is frozen and shared by

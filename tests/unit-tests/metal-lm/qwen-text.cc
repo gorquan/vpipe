@@ -1051,13 +1051,20 @@ TEST(metal_lm_smoke, a_context_saved_reads_back_token_exact) {
     const auto got = decode(back, want[0]);
     EXPECT_TRUE(got == want);
   }
-  // A file cut short is refused, and makes nothing.
+  // Keep the header but cut off the trailer. A mismatched prefix is
+  // decided before importing any K/V; accepting it must find the damage.
   {
-    std::filesystem::resize_file(file, std::filesystem::file_size(file) / 2);
-    std::string meta, err;
+    std::filesystem::resize_file(file, std::filesystem::file_size(file) - 1);
+    std::string meta = "unchanged", err = "old error";
+    bool checked = false;
+    auto miss = lm->load_context_if(file, [&](std::string_view saved) {
+      checked = saved == "meta-bytes";
+      return false;
+    }, &meta, &err);
+    EXPECT_TRUE(checked && !miss.valid() && err.empty() && meta == "unchanged");
     auto back = lm->load_context(file, &meta, &err);
     EXPECT_TRUE(!back.valid());
-    EXPECT_TRUE(!err.empty());
+    EXPECT_TRUE(!err.empty() && meta == "unchanged");
   }
 
   // Parked with the model kept warm: taken back by its key, as it was.

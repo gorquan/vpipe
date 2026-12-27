@@ -1639,6 +1639,13 @@ TextChatStage::process(RuntimeContext& ctx)
       conv_digests.push_back(message_digest(m));
     }
     vector<uint64_t> held;
+    // A saved conversation is useful only if the setup and at least one
+    // message match, and the caller has brought something new. For a disk
+    // hit decide from the header, before loading the potentially large K/V.
+    auto extends_held = [&] {
+      return held.size() >= 2 && held.size() < conv_digests.size()
+          && std::equal(held.begin(), held.end(), conv_digests.begin());
+    };
     bool have = false;
     auto* mgr = session()->services()->generative_model_manager();
     if (!conv.key.empty()) {
@@ -1647,7 +1654,7 @@ TextChatStage::process(RuntimeContext& ctx)
       if (mgr != nullptr && mgr->take_context(conv.key, _lm, &kept, &meta)
           && parse_digests_meta(meta, &held)) {
         _chat_ctx = std::move(kept);
-        have = true;
+        have = extends_held();
         conv_restored = "memory";
       } else if (!conv.dir.empty()) {
         const string file = context_file(conv.dir, conv.key);
@@ -1655,8 +1662,10 @@ TextChatStage::process(RuntimeContext& ctx)
         if (std::filesystem::exists(file, ec)) {
           const auto t0 = std::chrono::steady_clock::now();
           string err;
-          auto back = _lm->load_context(file, &meta, &err);
-          if (back.valid() && parse_digests_meta(meta, &held)) {
+          auto back = _lm->load_context_if(file, [&](string_view saved) {
+            return parse_digests_meta(saved, &held) && extends_held();
+          }, nullptr, &err);
+          if (back.valid()) {
             _chat_ctx = std::move(back);
             have = true;
             conv_restored = "disk";
@@ -1666,26 +1675,19 @@ TextChatStage::process(RuntimeContext& ctx)
                 _chat_ctx.seq_len(),
                 std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now() - t0).count()));
-          } else {
+          } else if (!err.empty()) {
             refuse(fmt("the saved conversation '{}' could not be read "
                        "back ({}); it is prefilled again", conv.key,
                        err)());
           }
-          // Read back, or unreadable: the file has had its use.
+          // Consumed, stale or unreadable: the file has had its use.
           std::filesystem::remove(file, ec);
         }
       }
     } else if (_conv_valid && _chat_ctx.valid()) {
       held = _conv_digests;
-      have = true;
+      have = extends_held();
       conv_restored = "stage";
-    }
-    // Reused when it holds the same setup and at least one message, all
-    // of them the beat's first ones, and the beat brings more.
-    if (have && (held.size() < 2 || held.size() >= conv_digests.size()
-                 || !std::equal(held.begin(), held.end(),
-                                conv_digests.begin()))) {
-      have = false;
     }
     size_t k = 0;   // the messages the context holds
     if (have) {
