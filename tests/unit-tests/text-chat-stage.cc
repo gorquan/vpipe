@@ -428,6 +428,7 @@ private:
 // without the model's streamed reply landing in the test log.
 class SilentUi final : public UiDelegateIntf {
 public:
+  bool interrupt_on_first_piece = false;
   void error(const VpipeFormat&) override {}
   void warn(const VpipeFormat&) override {}
   void info(const VpipeFormat&) override {}
@@ -439,6 +440,22 @@ public:
   }
   unique_ptr<UiTextStream> open_text_stream() override
   {
+    if (interrupt_on_first_piece) {
+      // Interrupt synchronously, without racing a timer against the GPU.
+      struct InterruptStream final : UiTextStream {
+        SilentUi* ui;
+        explicit InterruptStream(SilentUi* p) : ui(p) {}
+        void write(std::string_view piece) override
+        {
+          if (!piece.empty() && ui->interrupt_on_first_piece) {
+            ui->interrupt_on_first_piece = false;
+            ui->dispatch_interrupt();
+          }
+        }
+        void end() override {}
+      };
+      return make_unique<InterruptStream>(this);
+    }
     return make_unique<NullUiTextStream>();
   }
 };
@@ -2252,44 +2269,57 @@ TEST(text_chat_stage, metal_chat_media_gemma_image_audio_turn) {
 
 namespace {
 
-// Emits one FlexData object beat, then signals done.
+// A single conversation or a sequence of plain lines.
 class ObjectBeatSource : public TypedStage<ObjectBeatSource> {
 public:
   static constexpr const char* kTypeName = "ut-chat-object-source";
   using TypedStage::TypedStage;
 
-  FlexData beat;
+  vector<FlexData> beats;
 
   Job process(RuntimeContext& ctx) override
   {
-    if (_sent) { ctx.signal_done(); co_return; }
-    _sent = true;
-    co_await ctx.write(0, make_payload<FlexDataPayload>(beat));
+    if (_sent == beats.size()) { ctx.signal_done(); co_return; }
+    co_await ctx.write(0, make_payload<FlexDataPayload>(beats[_sent++]));
   }
 
 private:
-  bool _sent = false;
+  size_t _sent = 0;
 };
 
-// One graph -- source, text-chat, sink -- on `sess`, as a host runs a
-// turn: the turn record, or null.
-FlexData
-run_conversation_turn_(Session& sess, const char* path, const string& beat)
+struct ChatOptions {
+  int limit = 96;
+  int page_tokens = 16;
+  int max_pages = 512;
+  bool mtp = true;
+  const char* draft = nullptr;
+};
+
+vector<FlexData>
+run_chat_beats_(Session& sess, const char* path, vector<FlexData> beats,
+                ChatOptions options)
 {
+  ChatEnvScope backend("VPIPE_LLM_BACKEND", "metal");
   Pipeline pl("chat-conversation", &sess);
   auto src = make_unique<ObjectBeatSource>(
       &sess, "beat", vector<InEdge>{}, FlexData::make_object());
   src->allocate_oports(1);
-  src->beat = FlexData::from_json(beat);
+  src->beats = std::move(beats);
   auto* bsrc = static_cast<ObjectBeatSource*>(pl.insert_stage(std::move(src)));
   FlexData cfg = FlexData::make_object();
   {
     auto o = cfg.as_object();
     o.insert("hf_dir", FlexData::make_string(path));
-    o.insert("compute_dtype", FlexData::make_string("f16"));
-    o.insert("max_new_tokens", FlexData::make_int(96));
-    o.insert("page_tokens", FlexData::make_int(16));
-    o.insert("max_pages", FlexData::make_int(512));
+    o.insert("compute_dtype",
+             FlexData::make_string(options.draft ? "bf16" : "f16"));
+    o.insert("max_new_tokens", FlexData::make_int(options.limit));
+    o.insert("page_tokens", FlexData::make_int(options.page_tokens));
+    o.insert("max_pages", FlexData::make_int(options.max_pages));
+    o.insert("mtp", FlexData::make_bool(options.mtp));
+    if (options.draft) {
+      o.insert("draft_model", FlexData::make_string(options.draft));
+      o.insert("draft_block_size", FlexData::make_int(2));
+    }
     o.insert("keep_loaded", FlexData::make_real(60.0));
     o.insert("disable_thinking", FlexData::make_bool(true));
   }
@@ -2299,15 +2329,20 @@ run_conversation_turn_(Session& sess, const char* path, const string& beat)
   auto sk = make_unique<TurnSink>(
       &sess, "sink", vector<InEdge>{ { chat, 0 } }, FlexData::make_object());
   auto* sink = static_cast<TurnSink*>(pl.insert_stage(std::move(sk)));
-  ::setenv("VPIPE_LLM_BACKEND", "metal", 1);
   PipelineRuntime rt(&pl, &sess);
-  const bool launched = rt.launch();
-  ::unsetenv("VPIPE_LLM_BACKEND");
-  if (!launched) { return FlexData(); }
+  if (!rt.launch()) { return {}; }
   rt.wait_idle();
   rt.stop();
-  auto turns = sink->take();
-  return turns.empty() ? FlexData() : turns.back();
+  return sink->take();
+}
+
+// One graph per turn, as a host runs a conversation.
+FlexData
+run_conversation_turn_(Session& sess, const char* path, const string& beat,
+                       ChatOptions options = {})
+{
+  auto turns = run_chat_beats_(sess, path, {FlexData::from_json(beat)}, options);
+  return turns.size() == 1 ? turns.front() : FlexData();
 }
 
 string
@@ -2353,6 +2388,142 @@ conv_beat_(const vector<string>& msgs, const string& key,
 }
 
 }  // namespace
+
+// The first token came from prefill. On a cutoff each further decoded
+// token was streamed too. ChatML then adds <|im_end|> and a newline.
+TEST(text_chat_stage, metal_chat_cutoff_keeps_the_last_token) {
+  const char* path = std::getenv("VPIPE_QWEN35_TEST_MODEL_PATH");
+  if (!path || !*path) { return; }
+  Session sess;
+  auto ui = make_unique<SilentUi>();
+  auto* interrupt = ui.get();
+  sess.set_ui_delegate(std::move(ui));
+  for (int limit : {1, 4, 16}) {
+    const bool cut = limit == 16;
+    interrupt->interrupt_on_first_piece = cut;
+    ChatOptions opts{.limit = limit, .mtp = false};
+    vector<string> msgs = {
+        msg_("user", "Count from 1 to 100, one number per line.")};
+    const auto first = run_conversation_turn_(
+        sess, path, conv_beat_(msgs, "cut", ""), opts);
+    const int64_t n = int_field_(first, "prefilled");
+    const int64_t decoded = int_field_(first, "decoded");
+    const int64_t pos = int_field_(first, "ctx_pos");
+    std::printf("[chat.cutoff] %s: %lld prompt + %lld reply, pos %lld\n",
+                field_(first, "finish").c_str(), (long long)n,
+                (long long)decoded + 1, (long long)pos);
+    EXPECT_TRUE(field_(first, "finish") == (cut ? "interrupted" : "length"));
+    EXPECT_TRUE(n > 0 && decoded >= 0 && pos == n + 1 + decoded + 2);
+    EXPECT_TRUE(cut ? decoded < limit - 1 : decoded == limit - 1);
+    msgs.push_back(msg_("assistant", field_(first, "text")));
+    msgs.push_back(msg_("user", "Continue."));
+    opts.limit = 1;
+    const auto again = run_conversation_turn_(
+        sess, path, conv_beat_(msgs, "cut", ""), opts);
+    EXPECT_TRUE(field_(again, "restored") == "memory");
+    EXPECT_TRUE(int_field_(again, "reused") == pos);
+    EXPECT_TRUE(int_field_(again, "ctx_pos") ==
+                pos + int_field_(again, "prefilled") + 3);
+    EXPECT_TRUE(sess.drop_chat_context("cut").code == 0);
+    // A one-token answer also gives a replay check without assuming
+    // that a longer reply tokenizes the same way across piece boundaries.
+    if (limit == 1) {
+      const auto fresh = run_conversation_turn_(
+          sess, path, conv_beat_(msgs, "", ""), opts);
+      EXPECT_TRUE(int_field_(fresh, "prefilled") ==
+                  pos + int_field_(again, "prefilled"));
+    }
+  }
+}
+
+TEST(text_chat_stage, metal_chat_plain_recovers_after_failed_prefill) {
+  const char* path = std::getenv("VPIPE_QWEN35_TEST_MODEL_PATH");
+  if (!path || !*path) { return; }
+  Session sess;
+  sess.set_ui_delegate(make_unique<SilentUi>());
+  const auto line = FlexData::make_string("Say hello.");
+  string large;
+  for (int i = 0; i < 1024; ++i) { large += " word"; }
+  const auto turns = run_chat_beats_(
+      sess, path, {line, FlexData::make_string(large), line},
+      {.limit = 1, .page_tokens = 256, .max_pages = 2, .mtp = false});
+  ASSERT_TRUE(turns.size() == 3);
+  if (turns.size() != 3) { return; }
+  std::printf("[chat.retry] positions %lld, %lld, %lld\n",
+              (long long)int_field_(turns[0], "ctx_pos"),
+              (long long)int_field_(turns[1], "ctx_pos"),
+              (long long)int_field_(turns[2], "ctx_pos"));
+  EXPECT_TRUE(int_field_(turns[0], "ctx_pos") > 0);
+  EXPECT_TRUE(field_(turns[1], "text").empty());
+  EXPECT_TRUE(int_field_(turns[1], "ctx_pos") == 0);
+  EXPECT_TRUE(int_field_(turns[2], "prefilled") > 0);
+  EXPECT_TRUE(int_field_(turns[2], "ctx_pos") ==
+              int_field_(turns[0], "ctx_pos"));
+  EXPECT_TRUE(field_(turns[2], "text") == field_(turns[0], "text"));
+}
+
+TEST(text_chat_stage, metal_chat_only_parks_a_complete_turn) {
+  const char* path = std::getenv("VPIPE_QWEN35_TEST_MODEL_PATH");
+  if (!path || !*path) { return; }
+  const auto beat = conv_beat_({msg_("user", "Say hello.")}, "close", "");
+  auto run = [&](int slots, bool keep) {
+    Session sess;
+    sess.set_ui_delegate(make_unique<SilentUi>());
+    const auto turn = run_conversation_turn_(
+        sess, path, beat,
+        {.limit = 1, .page_tokens = slots, .max_pages = 1, .mtp = false});
+    std::printf("[chat.close] %d slots: %s\n", slots,
+                field_(turn, "finish").c_str());
+    EXPECT_TRUE(field_(turn, "finish") == (keep ? "length" : "error"));
+    EXPECT_TRUE((sess.drop_chat_context("close").code == 0) == keep);
+    if (!keep) {
+      EXPECT_TRUE(int_field_(turn, "ctx_pos") == 0);
+      EXPECT_TRUE(field_(turn, "tool_calls") == "[]");
+    }
+    return turn;
+  };
+  const auto first = run(256, true);
+  const int n = (int)int_field_(first, "prefilled");
+  ASSERT_TRUE(n > 1);
+  if (n <= 1) { return; }
+  run(n - 1, false);   // prefill
+  run(n, false);       // last token
+  run(n + 1, false);   // assistant close
+  run(n + 2, false);   // separator
+  const auto exact = run(n + 3, true);
+  EXPECT_TRUE(int_field_(exact, "ctx_pos") == n + 3);
+}
+
+TEST(text_chat_stage, metal_chat_short_dflash_is_not_a_budget_hit) {
+  const char* path = std::getenv("VPIPE_DFLASH_TEST_TARGET");
+  const char* draft = std::getenv("VPIPE_DFLASH_TEST_DRAFT");
+  if (!path || !*path || !draft || !*draft) { return; }
+  const auto beat = conv_beat_(
+      {msg_("user", "Count from 1 to 100, one number per line.")}, "short", "");
+  auto run = [&](int slots) {
+    Session sess;
+    sess.set_ui_delegate(make_unique<SilentUi>());
+    return run_conversation_turn_(
+        sess, path, beat, {.limit = 8, .page_tokens = slots,
+                           .max_pages = 1, .draft = draft});
+  };
+  const auto full = run(256);
+  EXPECT_TRUE(field_(full, "finish") == "length");
+  EXPECT_TRUE(int_field_(full, "rounds") > 0);
+  const int n = (int)int_field_(full, "prefilled");
+  ASSERT_TRUE(n > 0);
+  if (n <= 0) { return; }
+  // One two-row verify fits; the next block cannot fit even if only
+  // the anchor was kept. No natural stop or user interruption.
+  const auto partial = run(n + 2);
+  const auto decoded = int_field_(partial, "decoded");
+  std::printf("[chat.dflash] kept %lld of 8: %s\n", (long long)decoded + 1,
+              field_(partial, "finish").c_str());
+  EXPECT_TRUE(int_field_(partial, "rounds") == 1);
+  EXPECT_TRUE(decoded >= 0 && decoded <= 1);
+  EXPECT_TRUE(field_(partial, "finish") == "error");
+  EXPECT_TRUE(int_field_(partial, "ctx_pos") == 0);
+}
 
 TEST(text_chat_stage, metal_chat_conversation_kept_saved_read_back) {
   const char* path = std::getenv("VPIPE_QWEN35_TEST_MODEL_PATH");
