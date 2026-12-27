@@ -14447,14 +14447,11 @@ MetalQwenModel::decode_pipelined(
 {
   out_ids.clear();
   if (n_steps <= 0) { return true; }
-  const bool embed_ok =
-      _kquant ? (_embed_is_q6k || _kq_embed_dense) : _fn_embed.valid();
-  if (!embed_ok || !_fn_argmax.valid() || !_fn_sample.valid()) {
+  if (!embed_in_stream_ok_() || !_fn_argmax.valid() || !_fn_sample.valid()) {
     return false;
   }
   if (!ensure_decode_scratch_()) { return false; }
   const Config& c = _cfg;
-  const int H = c.hidden;
   const bool greedy = (temperature <= 0.0f);
 
   // GPU-resident token chain (gen_ids[0]=seed; argmax/sample writes [s+1],
@@ -14514,19 +14511,8 @@ MetalQwenModel::decode_pipelined(
       ComputeEncoder enc = stream.begin_compute();
       // Zero-copy embed: gather row gen_ids[s] -> _d_x in this command
       // buffer (no muxer command buffer + host memcpy).
-      if (_kquant) {
-        embed_q6k_(enc, gen_ids, (std::size_t)s, _d_x, 1);
-      } else {
-        enc.set_function(_fn_embed);
-        enc.set_buffer(0, gen_ids, (std::size_t)s * sizeof(std::int32_t));
-        enc.set_buffer(1, _embed_w);
-        enc.set_buffer(2, _embed_s);
-        enc.set_buffer(3, _embed_b);
-        enc.set_buffer(4, _d_x);
-        enc.set_constant(5, H);
-        enc.dispatch({(unsigned)H, 1, 1}, {256, 1, 1});
-        if (_prism) { prism_rows_(enc, _d_x, 0, _d_x, 0, 1, H, true); }
-      }
+      encode_embed_ids_(enc, gen_ids, (std::size_t)s * sizeof(std::int32_t),
+                        _d_x, 1);
 
       // Text decode: rope position == KV slot position.
       encode_decode_step_(enc, cid, pos, pos, page_off, n_pages, slot, pgt,
@@ -14729,9 +14715,9 @@ MetalQwenModel::pdecode_begin(ContextId cid, std::int32_t first_token,
                               const GpuSamplerParams& sp, int max_tokens,
                               int rope_first)
 {
-  const bool embed_ok =
-      _kquant ? (_embed_is_q6k || _kq_embed_dense) : _fn_embed.valid();
-  if (!embed_ok || !_fn_argmax.valid() ||
+  // Check the table's gather before starting the session. Even an affine
+  // backbone can have a dense embedding with no scales or biases.
+  if (!embed_in_stream_ok_() || !_fn_argmax.valid() ||
       (!sp.greedy && !_fn_sample.valid())) {
     return false;
   }
@@ -14853,22 +14839,8 @@ MetalQwenModel::pdecode_commit(ContextId cid)
   {
     ComputeEncoder enc = pd.stream.begin_compute();
     // In-stream embed gather of gen_ids[in_idx] -> _d_x.
-    if (_kquant) {
-      embed_q6k_(enc, pd.gen_ids, (std::size_t)in_idx, _d_x, 1);
-    } else {
-      enc.set_function(_fn_embed);
-      enc.set_buffer(0, pd.gen_ids,
-                     (std::size_t)in_idx * sizeof(std::int32_t));
-      enc.set_buffer(1, _embed_w);
-      enc.set_buffer(2, _embed_s);
-      enc.set_buffer(3, _embed_b);
-      enc.set_buffer(4, _d_x);
-      enc.set_constant(5, _cfg.hidden);
-      enc.dispatch({(unsigned)_cfg.hidden, 1, 1}, {256, 1, 1});
-      if (_prism) {
-        prism_rows_(enc, _d_x, 0, _d_x, 0, 1, _cfg.hidden, true);
-      }
-    }
+    encode_embed_ids_(enc, pd.gen_ids,
+                      (std::size_t)in_idx * sizeof(std::int32_t), _d_x, 1);
 
     encode_decode_step_(enc, cid, pos, rpos, page_off, n_pages, slot, pd.pgt, 0);
 

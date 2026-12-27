@@ -3,6 +3,10 @@
 // e4b and Qwen.
 
 #include "tests/unit-tests/metal-lm/metal-lm-test-common.h"
+#include "generative-models/quantize/safetensors-writer.h"
+
+#include <filesystem>
+#include <unistd.h>
 
 // Per-token GPU-resident pipelined decode (LoadedLanguageModel::pdecode_*):
 // greedy output must be token-identical to the synchronous next_token loop,
@@ -417,6 +421,105 @@ TEST(metal_lm_smoke, gemma_e4b_pdecode_rollback_correct) {
               ref.size(), gen.size(), S, K2, mism);
   ASSERT_TRUE(gen.size() == ref.size());
   EXPECT_TRUE(mism == 0);
+}
+
+// One full-attention layer with zero projections leaves the input on the
+// residual stream. One-hot BF16 embeddings and a shifted head make token i
+// predict i+1, so even a gather stuck on the first ID fails on step two.
+TEST(metal_pdecode, qwen_dense_embedding) {
+  Session sess;
+  auto* mc = sess.metal_compute();
+  if (!mc || !mc->valid()) { return; }
+
+  namespace fs = std::filesystem;
+  std::string tmp = (fs::temp_directory_path() / "vpipe-embed-XXXXXX").string();
+  const char* created = ::mkdtemp(tmp.data());
+  EXPECT_TRUE(created != nullptr);
+  if (!created) { return; }
+  constexpr int H = 256;
+  constexpr std::uint16_t one = 0x3f80;   // BF16
+  genai::MetalQwenModel::Config c;
+  c.n_layers = c.n_heads = c.n_kv_heads = c.full_attn_interval = 1;
+  c.hidden = c.head_dim = c.ffn_inner = c.vocab = H;
+  c.max_pages = 4;
+  c.autotune = false;
+  c.attn_output_gate = false;
+  c.tie_embeddings = false;
+  c.zero_centered_norm = false;
+  const std::string root = c.weight_prefix + c.model_seg;
+  for (bool w4 : {false, true}) {
+    const std::string dir = tmp + (w4 ? "/w4" : "/dense");
+    genai::SafetensorsWriter w(dir);
+    auto put = [&](const std::string& name,
+                   const std::vector<std::int64_t>& shape,
+                   const std::vector<std::uint16_t>& v) {
+      EXPECT_TRUE(w.add(name, "BF16", shape, v.data(), v.size() * 2));
+    };
+    std::vector<std::uint16_t> table(H * H), head(H * H);
+    for (int i = 0; i < H; ++i) {
+      table[i * H + i] = one;
+      head[((i + 1) % H) * H + i] = one;
+    }
+    put(root + "embed_tokens.weight", {H, H}, table);
+    put("lm_head.weight", {H, H}, head);
+    for (auto name : {"norm", "layers.0.input_layernorm",
+                      "layers.0.post_attention_layernorm",
+                      "layers.0.self_attn.q_norm", "layers.0.self_attn.k_norm"}) {
+      put(root + name + ".weight", {H}, std::vector<std::uint16_t>(H, one));
+    }
+    for (auto name : {"self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj",
+                      "self_attn.o_proj", "mlp.gate_proj", "mlp.up_proj",
+                      "mlp.down_proj"}) {
+      const std::string p = root + "layers.0." + name;
+      if (w4) {
+        std::vector<std::uint32_t> zeros(H * H / 8);
+        EXPECT_TRUE(w.add(p + ".weight", "U32", {H, H / 8}, zeros.data(),
+                          zeros.size() * 4));
+        put(p + ".scales", {H, H / 64},
+            std::vector<std::uint16_t>(H * H / 64, one));
+        put(p + ".biases", {H, H / 64},
+            std::vector<std::uint16_t>(H * H / 64));
+      } else {
+        put(p + ".weight", {H, H}, std::vector<std::uint16_t>(H * H));
+      }
+    }
+    EXPECT_TRUE(w.close());
+    for (bool bf16 : {false, true}) {
+      c.use_bf16 = bf16;
+      auto m = genai::MetalQwenModel::load(dir, mc, c);
+      EXPECT_TRUE(m && m->uses_dense() == !w4);
+      if (!m) { continue; }
+      const std::int32_t first = 17;
+      const std::vector<std::int32_t> want{18, 19, 20, 21};
+      auto tok = first;
+      for (auto expected : want) {
+        tok = m->forward_argmax(tok);
+        EXPECT_TRUE(tok == expected);
+        if (tok != expected) { break; }
+      }
+      std::vector<std::int32_t> fixed, stream;
+      auto* cm = m->context_manager();
+      auto a = cm->acquire_root();
+      auto b = cm->acquire_root();
+      EXPECT_TRUE(a.valid() && b.valid());
+      if (!a.valid() || !b.valid()) { continue; }
+      EXPECT_TRUE(m->decode_pipelined(a, first, (int)want.size(), fixed));
+      EXPECT_TRUE(m->pdecode_begin(b, first, {}, {}, (int)want.size()));
+      while (stream.size() < want.size() && m->pdecode_commit(b)) {
+        stream.push_back(m->pdecode_next(b));
+      }
+      m->pdecode_end(b);
+      cm->release(a);
+      cm->release(b);
+      std::printf("[dense embed] %s layers, %s compute: fixed=%d stream=%d\n",
+                  w4 ? "w4" : "bf16", bf16 ? "bf16" : "f16",
+                  fixed == want, stream == want);
+      EXPECT_TRUE(fixed == want);
+      EXPECT_TRUE(stream == want);
+    }
+  }
+  std::error_code ec;
+  fs::remove_all(tmp, ec);
 }
 
 // Qwen3.5 single-stream pdecode (depth-D ring) must match the synchronous
