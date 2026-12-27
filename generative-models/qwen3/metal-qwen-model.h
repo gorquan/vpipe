@@ -984,11 +984,13 @@ public:
   const metal_compute::SharedBuffer*
   encode_decode_prewritten(metal_compute::ComputeEncoder& enc, ContextId cid,
                            int rope_pos = -1);
-  // Prefill the prompt by looping forward() over the ids (v1 has no
-  // batched GEMM path yet); returns the [vocab] logits at the last
-  // position. Empty on failure.
+  // Text prefill, returning the last position's logits. After a picture
+  // the first text position can differ from the next K/V slot.
   std::vector<float> prefill(ContextId cid,
                              const std::vector<std::int32_t>& ids);
+  std::vector<float> prefill_at(ContextId cid,
+                               const std::vector<std::int32_t>& ids,
+                               int rope_pos);
   // Every row's logits ([n * vocab]) of a prefill: teacher forcing and
   // evaluation. Hyper-connection models only for now (empty otherwise).
   // `mtp_logits`, when given and the model carries an MTP head, receives
@@ -1492,7 +1494,7 @@ private:
   // not the prompt. The last piece's logits.
   std::vector<float> forward_pieces_(ContextId cid,
                                      const metal_compute::SharedBuffer& x,
-                                     int n);
+                                     int n, int rope_pos = -1);
   static int prefill_piece_();
   // A hyper-connection prefill of n rows: its pieces' rows (balanced, at
   // most hc_piece_rows).
@@ -1514,7 +1516,7 @@ private:
       metal_compute::SharedBuffer* taps_out = nullptr,
       int key_valid_len = 0, int stop_after_layer = -1,
       const DeepstackInject* deepstack = nullptr,
-      PrefillWindow* win = nullptr, int tap_row0 = 0);
+      PrefillWindow* win = nullptr, int tap_row0 = 0, int rope_pos = -1);
 
 
   // ---- Batched (N-branch parallel) decode --------------------------

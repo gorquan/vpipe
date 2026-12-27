@@ -70,6 +70,8 @@ public:
 
   std::int32_t
   prefill(ContextId ctx, std::span<const std::int32_t> tokens) override;
+  std::int32_t prefill_at(ContextId ctx, std::span<const std::int32_t> tokens,
+                          int rope_pos);
   std::int32_t decode_one(ContextId ctx, std::int32_t id) override;
   const std::vector<float>& last_logits_host() const override { return _logits; }
 

@@ -10399,6 +10399,13 @@ MetalQwenModel::forward(ContextId cid, std::int32_t token_id, int rope_pos)
 std::vector<float>
 MetalQwenModel::prefill(ContextId cid, const std::vector<std::int32_t>& ids)
 {
+  return prefill_at(cid, ids, -1);
+}
+
+std::vector<float>
+MetalQwenModel::prefill_at(ContextId cid, const std::vector<std::int32_t>& ids,
+                           int rope_pos)
+{
   const int n = (int)ids.size();
   if (n <= 0) { return {}; }
   if (_cfg.hc()) {
@@ -10435,7 +10442,8 @@ MetalQwenModel::prefill(ContextId cid, const std::vector<std::int32_t>& ids)
                                (std::size_t)std::min(piece, n - i - m))
                          : std::span<const std::int32_t>();
       hc_taps_piece_(taps, i, m, run);
-      r = forward_hc_(cid, part, nullptr, nullptr, nullptr, -1, nullptr, &run);
+      r = forward_hc_(cid, part, nullptr, nullptr, nullptr,
+                      rope_pos < 0 ? -1 : rope_pos + i, nullptr, &run);
       if (r.empty() || !hc_taps_ingest_(taps, i, m, run)) { return {}; }
       if (_prefill_progress) { _prefill_progress(i + m, n); }
       if (prime &&
@@ -10448,7 +10456,7 @@ MetalQwenModel::prefill(ContextId cid, const std::vector<std::int32_t>& ids)
     }
     return r;
   }
-  if (n == 1) { return forward(cid, ids[0]); }   // decode path handles n=1
+  if (n == 1) { return forward(cid, ids[0], rope_pos); }
   SharedBuffer emb =
       _muxer->fetch_text(std::span<const std::int32_t>(ids.data(), ids.size()));
   if (emb.empty()) { return {}; }
@@ -10477,13 +10485,13 @@ MetalQwenModel::prefill(ContextId cid, const std::vector<std::int32_t>& ids)
   // A long prompt goes in pieces -- unless the MTP seed or the DFlash taps
   // need the whole of it in one forward.
   if (!seed && !tapping && n > prefill_piece_()) {
-    return forward_pieces_(cid, x, n);
+    return forward_pieces_(cid, x, n, rope_pos);
   }
   std::vector<float> r =
       forward_chunk_(cid, x, n, nullptr, nullptr, false, nullptr, false,
                      nullptr, seed ? &allh : nullptr,
                      tapping ? &tl : nullptr, tapping ? &taps : nullptr, 0,
-                     -1, nullptr, nullptr, tapping ? n - trows : 0);
+                     -1, nullptr, nullptr, tapping ? n - trows : 0, rope_pos);
   if (seed && !allh.empty()) {
     _mtp_prefix_h = std::move(allh);
     _mtp_prefix_ids = ids;
@@ -10660,7 +10668,8 @@ MetalQwenModel::prefill_piece_()
 }
 
 std::vector<float>
-MetalQwenModel::forward_pieces_(ContextId cid, const SharedBuffer& x, int n)
+MetalQwenModel::forward_pieces_(ContextId cid, const SharedBuffer& x, int n,
+                               int rope_pos)
 {
   // Balanced pieces, so the last is never a sliver (a 1-row piece would
   // be a decode step's shape).
@@ -10675,7 +10684,9 @@ MetalQwenModel::forward_pieces_(ContextId cid, const SharedBuffer& x, int n)
                 static_cast<const std::uint8_t*>(x.contents())
                     + (std::size_t)r0 * rowb,
                 (std::size_t)m * rowb);
-    r = forward_chunk_(cid, part, m, nullptr, nullptr);
+    r = forward_chunk_(cid, part, m, nullptr, nullptr, false, nullptr, false,
+                       nullptr, nullptr, nullptr, nullptr, 0, -1, nullptr,
+                       nullptr, 0, rope_pos < 0 ? -1 : rope_pos + r0);
     if (r.empty()) { return r; }
     if (_prefill_progress) { _prefill_progress(r0 + m, n); }
   }
@@ -11502,7 +11513,7 @@ MetalQwenModel::forward_chunk_(ContextId cid, const SharedBuffer& x, int n,
                                SharedBuffer* taps_out, int key_valid_len,
                                int stop_after_layer,
                                const DeepstackInject* deepstack,
-                               PrefillWindow* win, int tap_row0)
+                               PrefillWindow* win, int tap_row0, int rope_pos)
 {
   const Config& c = _cfg;
   const int H = c.hidden, D = c.head_dim, Hq = c.n_heads, Hkv = c.n_kv_heads;
@@ -11864,7 +11875,8 @@ MetalQwenModel::forward_chunk_(ContextId cid, const SharedBuffer& x, int n,
       enc.set_constant(3, n);
       enc.set_constant(4, D);
       enc.set_constant(5, c.rotary_dim);
-      enc.set_constant(6, q_offset);
+      // The attention mask and page table still use the K/V offset.
+      enc.set_constant(6, rope_pos < 0 ? q_offset : rope_pos);
       if (q && qtemp) {
         enc.set_constant(7, c.attn_temp_beta);
         enc.set_constant(8, c.attn_temp_orig);

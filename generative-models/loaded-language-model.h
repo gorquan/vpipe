@@ -352,7 +352,8 @@ public:
 
   // Run prefill over `tokens`. Returns the argmax of the next-token
   // logits, or -1 on failure. Also stashes the predicted id on the
-  // Context so a subsequent next_token() picks it up.
+  // Context so a subsequent next_token() picks it up. Text appended
+  // after an mROPE image continues the context's rotary positions.
   std::int32_t prefill(Context&                          ctx,
                        std::span<const std::int32_t>     tokens);
 
@@ -376,8 +377,8 @@ public:
   // TokenRef::embeddings_host + image_token_offset/audio_token_offset.
   // When `image_grids` is non-empty (one (grid_h, grid_w) per image-token
   // run, left-to-right), 3-axis interleaved mROPE positions are built and
-  // ctx's post-image rotary position is set for subsequent next_token();
-  // empty grids => plain 1-D RoPE (audio/text). Returns the next-token
+  // continued from the context's next position. Empty grids mean
+  // sequential positions for audio/text. Returns the next-token
   // argmax or -1. Requires the metal backend.
   std::int32_t prefill_multimodal_metal(
       Context&                                  ctx,
@@ -658,7 +659,7 @@ private:
 // a free function so unit tests can validate it against mlx-vlm's
 // get_rope_index outputs without needing a real model load.
 //
-//   refs[i].kind == Text       -> position[*][i] = cur, cur++
+//   Text or AudioTokens         -> position[*][i] = cur, cur++
 //   refs[i].kind == ImageTokens
 //     (one continuous run of N_k = mh_k*mw_k entries per image k)
 //                              -> T = base, H = base + (off/mw),

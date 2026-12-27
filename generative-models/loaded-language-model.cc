@@ -54,6 +54,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <mutex>
 #include <unordered_map>
 #include <utility>
@@ -1746,6 +1747,11 @@ LoadedLanguageModel::prefill(Context&                       ctx,
                              span<const int32_t>            tokens)
 {
   if (!valid() || !ctx.valid() || tokens.empty()) { return -1; }
+  const int rope_pos = ctx._rope_next_position;
+  if (rope_pos >= 0 &&
+      tokens.size() > (size_t)(std::numeric_limits<int>::max() - rope_pos)) {
+    return -1;
+  }
   PerfAuxScope _perf(_impl->session, kPerfLaneLLM, kGvidLlmPrefill,
                      kPerfLlmPrefillBegin, tokens.size());
   if (_impl->metal_backend
@@ -1754,10 +1760,20 @@ LoadedLanguageModel::prefill(Context&                       ctx,
     // cache internally. Gemma-4 needs the raw ids for its per-layer-
     // input embeddings, so it MUST take this path (not muxer +
     // forward_chunk).
-    int32_t r = dispatch_(_impl->runtime, [this, &ctx, tokens]() -> int32_t {
+    int32_t r = dispatch_(_impl->runtime, [&]() -> int32_t {
+      // A text follow-up still uses the ordinary token-id prefill (its
+      // chunking, drafter and progress), starting where the image left
+      // the rotary cursor rather than at the next physical K/V slot.
+      if (rope_pos >= 0) {
+        auto* q = dynamic_cast<MetalQwenModelExec*>(_impl->exec.get());
+        if (q) { return q->prefill_at(ctx._id, tokens, rope_pos); }
+      }
       return _impl->exec->prefill(ctx._id, tokens);
     });
-    if (r >= 0) { ctx._last_predicted = r; }
+    if (r >= 0) {
+      ctx._last_predicted = r;
+      if (rope_pos >= 0) { ctx._rope_next_position += (int)tokens.size(); }
+    }
     return r;
   }
   return -1;   // metal-only build reaches here only if not metal_backend
@@ -1895,11 +1911,29 @@ LoadedLanguageModel::prefill_multimodal_metal(
   int rope_next = -1;
   // mROPE families only: a 1-D RoPE family (Mistral3) positions its
   // image rows like text whatever grids the caller passes.
-  const bool have_grids = !image_grids.empty() && !_impl->image_rope_1d;
+  const bool have_grids = !_impl->image_rope_1d &&
+      (!image_grids.empty() || ctx._rope_next_position >= 0);
   if (have_grids) {
+    // Grids describe just this suffix. Before the first picture the
+    // prefix is plain text; after one it may occupy more slots than
+    // rotary positions, including when restored from disk or branched.
+    const int base = ctx._rope_next_position >= 0
+                         ? ctx._rope_next_position : ctx.seq_len();
+    if (base < 0 ||
+        refs.size() > (size_t)(std::numeric_limits<int>::max() - base)) {
+      return -1;
+    }
     if (!build_mrope_position_ids(refs, image_grids, &pos_t, &pos_h, &pos_w,
                                   &rope_next)) {
       return -1;
+    }
+    if (base != 0) {
+      for (int i = 0; i < n; ++i) {
+        pos_t[i] += base;
+        pos_h[i] += base;
+        pos_w[i] += base;
+      }
+      rope_next += base;
     }
   }
 
@@ -2233,7 +2267,12 @@ LoadedLanguageModel::pdecode_end(Context& ctx)
 {
   if (!valid() || !ctx.valid() || !_impl->metal_backend) { return; }
   dispatch_(_impl->runtime, [&]() -> int {
+    // commit() advanced the cursor even for a speculative input. End
+    // rolls those slots back before the separator or next turn is fed.
+    const bool positioned = ctx._rope_next_position >= 0;
+    const int before = positioned ? ctx.seq_len() : 0;
     _impl->exec->pdecode_end(ctx._id);
+    if (positioned) { ctx._rope_next_position -= before - ctx.seq_len(); }
     return 0;
   });
 }
@@ -2773,6 +2812,7 @@ build_mrope_position_ids(
     int*                                     out_rope_next_position)
 {
   if (!out_pos_t || !out_pos_h || !out_pos_w) { return false; }
+  if (refs.size() > (size_t)std::numeric_limits<int>::max()) { return false; }
   const int N = static_cast<int>(refs.size());
   out_pos_t->assign(N, 0);
   out_pos_h->assign(N, 0);
@@ -2780,68 +2820,28 @@ build_mrope_position_ids(
 
   int cur = 0;
   std::size_t img_idx = 0;
-  int img_off = 0;       // offset within current image
-  int img_base = 0;      // cur at start of current image
-  int img_local_max = 0; // running max of (t, h, w) intra-image
-  bool in_image = false;
-
-  auto close_image_if_open = [&]() {
-    if (in_image) {
-      cur = img_base + img_local_max + 1;
-      in_image = false;
-    }
-  };
-
-  for (int i = 0; i < N; ++i) {
-    if (refs[i].kind == TokenRef::Kind::Text) {
-      close_image_if_open();
+  for (int i = 0; i < N; ) {
+    if (refs[i].kind != TokenRef::Kind::ImageTokens) {
       (*out_pos_t)[i] = cur;
       (*out_pos_h)[i] = cur;
       (*out_pos_w)[i] = cur;
       ++cur;
-    } else {
-      // ImageTokens. If the previous image just finished (img_off
-      // reached its size) we close it here so the new image gets a
-      // fresh base. This handles the back-to-back-image case where no
-      // text ref sits between two images.
-      if (in_image && img_off == 0) {
-        // Already opened this iteration (no-op).
-      }
-      if (!in_image) {
-        img_base      = cur;
-        img_off       = 0;
-        img_local_max = 0;
-        in_image      = true;
-      }
-      if (img_idx >= image_grids.size()) {
-        return false;
-      }
-      const int mh = image_grids[img_idx].first;
-      const int mw = image_grids[img_idx].second;
-      if (mh <= 0 || mw <= 0) {
-        return false;
-      }
-      const int t_idx = 0;
-      const int h_idx = img_off / mw;
-      const int w_idx = img_off % mw;
-      (*out_pos_t)[i] = img_base + t_idx;
-      (*out_pos_h)[i] = img_base + h_idx;
-      (*out_pos_w)[i] = img_base + w_idx;
-      const int local_max = std::max({t_idx, h_idx, w_idx});
-      if (local_max > img_local_max) {
-        img_local_max = local_max;
-      }
-      ++img_off;
-      if (img_off >= mh * mw) {
-        ++img_idx;
-        // Close this image immediately so a subsequent ImageTokens
-        // ref opens a fresh base for the next image. A subsequent
-        // Text ref will also re-close (no-op).
-        close_image_if_open();
-      }
+      ++i;
+      continue;
     }
+    // Consume a whole grid, even if another follows it immediately.
+    // A text or audio row cannot silently restart an incomplete grid.
+    if (img_idx == image_grids.size()) { return false; }
+    const auto [mh, mw] = image_grids[img_idx++];
+    if (mh <= 0 || mw <= 0 || mh > (N - i) / mw) { return false; }
+    for (int off = 0; off < mh * mw; ++off, ++i) {
+      if (refs[i].kind != TokenRef::Kind::ImageTokens) { return false; }
+      (*out_pos_t)[i] = cur;
+      (*out_pos_h)[i] = cur + off / mw;
+      (*out_pos_w)[i] = cur + off % mw;
+    }
+    cur += std::max(mh, mw);
   }
-  close_image_if_open();
   // Confirm we consumed exactly the supplied image_grids.
   if (img_idx != image_grids.size()) {
     return false;

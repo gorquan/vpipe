@@ -145,6 +145,14 @@ MetalQwenModelExec::metal_cid_(ContextId ctx) const
 std::int32_t
 MetalQwenModelExec::prefill(ContextId ctx, std::span<const std::int32_t> tokens)
 {
+  return prefill_at(ctx, tokens, -1);
+}
+
+std::int32_t
+MetalQwenModelExec::prefill_at(ContextId ctx,
+                              std::span<const std::int32_t> tokens,
+                              int rope_pos)
+{
   if (tokens.empty()) {
     return -1;
   }
@@ -153,7 +161,7 @@ MetalQwenModelExec::prefill(ContextId ctx, std::span<const std::int32_t> tokens)
     return -1;
   }
   std::vector<std::int32_t> ids(tokens.begin(), tokens.end());
-  _logits = _model->prefill(st->metal_cid, ids);
+  _logits = _model->prefill_at(st->metal_cid, ids, rope_pos);
   if (_logits.empty()) {
     return -1;
   }
