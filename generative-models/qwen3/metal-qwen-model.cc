@@ -10422,7 +10422,6 @@ MetalQwenModel::prefill(ContextId cid, const std::vector<std::int32_t>& ids)
     if (prime) { run.resid = &resid; }
     const int piece = hc_piece_(n);
     const HcTaps taps = hc_taps_begin_(cid, n, piece);
-    if (taps.trows > 0 && taps.buf.empty()) { return {}; }
     // Each piece's n-gram rows read under the one before it
     // (VPIPE_QWEN_PLE_AHEAD=0: each at its own forward, an A/B).
     HcPleAhead ple_ahead;
@@ -10463,8 +10462,9 @@ MetalQwenModel::prefill(ContextId cid, const std::vector<std::int32_t>& ids)
   const int limit = seed ? n : std::min(n, prefill_piece_());
   const int pieces = 1 + (n - 1) / limit;
   const int piece = 1 + (n - 1) / pieces;
+  // With no capture buffer the drafter skips this append (trows == 0)
+  // and the target uses the ordinary balanced pieces.
   const HcTaps taps = hc_taps_begin_(cid, n, limit);
-  if (taps.trows > 0 && taps.buf.empty()) { return {}; }
   HcRun run;
   std::vector<float> r;
   for (int i = 0; i < n; ) {
