@@ -161,6 +161,7 @@ if(APPLE AND VPIPE_BUILD_APPLE_SILICON)
         gguf-convert.cc
         gguf-deepseek41.cc
         gguf-qwen4exp.cc
+        context-branches.cc
         metal-lm/attention.cc
         metal-lm/batched-decode.cc
         metal-lm/bench.cc
