@@ -343,10 +343,9 @@ MetalMuseGlimmerModelExec::state_for_(ContextId ctx)
   if (_model == nullptr) { return {}; }
   auto it = _map.find(ctx.v);
   if (it != _map.end()) { return it->second; }
-  const ContextId cid = _model->context_manager()->acquire_root();
-  if (!cid.valid()) { return {}; }
-  _map.emplace(ctx.v, cid);
-  return cid;
+  auto& cm = *_model->context_manager();
+  auto* id = context_branches::adopt(cm, _map, ctx, cm.acquire_root());
+  return id ? *id : ContextId{};
 }
 
 ContextId
@@ -366,15 +365,14 @@ MetalMuseGlimmerModelExec::context_seq_len(ContextId ctx) const
 }
 
 bool
-MetalMuseGlimmerModelExec::branch_context(ContextId parent, ContextId child)
+MetalMuseGlimmerModelExec::branch_contexts(ContextId parent,
+                                           std::span<const ContextId> children)
 {
   if (_model == nullptr) { return false; }
   auto it = _map.find(parent.v);
   if (it == _map.end()) { return false; }
-  const ContextId c = _model->context_manager()->branch(it->second);
-  if (!c.valid()) { return false; }
-  _map[child.v] = c;
-  return true;
+  return context_branches::fork(*_model->context_manager(), _map, it->second,
+                                children);
 }
 
 void
@@ -394,10 +392,7 @@ MetalMuseGlimmerModelExec::reserve_branch_context(ContextId child, int)
   if (_model == nullptr) { return false; }
   // buffers only, no pages held: a branch's pages come from the pool as
   // it appends and go back at the detach
-  auto ids = _model->context_manager()->reserve_branches(1, 0);
-  if (ids.empty() || !ids[0].valid()) { return false; }
-  _map[child.v] = ids[0];
-  return true;
+  return context_branches::reserve(*_model->context_manager(), _map, child);
 }
 
 bool

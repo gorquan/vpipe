@@ -11,7 +11,7 @@
 // forks/frees this exec's KV on branch/release.
 
 #include "generative-models/gemma4/metal-gemma-model.h"
-#include "generative-models/model-exec.h"
+#include "generative-models/context-branches.h"
 
 #include <cstdint>
 #include <memory>
@@ -24,7 +24,7 @@ namespace vpipe::metal_compute { class MetalCompute; }
 
 namespace vpipe::genai {
 
-class MetalGemmaModelExec : public ModelExec {
+class MetalGemmaModelExec : public MappedModelExec {
 public:
   MetalGemmaModelExec(const std::string&             model_dir,
                       metal_compute::MetalCompute*   mc,
@@ -79,7 +79,8 @@ public:
   }
   const std::vector<float>& last_logits_host() const override { return _logits; }
 
-  bool branch_context(ContextId parent, ContextId child) override;
+  bool branch_contexts(ContextId parent,
+                       std::span<const ContextId> children) override;
   void release_context(ContextId ctx) override;
 
   // Read-only KV length of a context (0 = never touched). The gemma

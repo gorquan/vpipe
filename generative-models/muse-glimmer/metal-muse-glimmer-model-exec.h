@@ -11,7 +11,7 @@
 // output is the plain decode's).
 
 #include "generative-models/muse-glimmer/metal-muse-glimmer-model.h"
-#include "generative-models/model-exec.h"
+#include "generative-models/context-branches.h"
 #include "generative-models/speculative-decode.h"
 #include "generative-models/i8-prefill-tier.h"
 
@@ -27,7 +27,7 @@ namespace vpipe::metal_compute { class MetalCompute; }
 
 namespace vpipe::genai {
 
-class MetalMuseGlimmerModelExec : public ModelExec, public SpecDecodeExt,
+class MetalMuseGlimmerModelExec : public MappedModelExec, public SpecDecodeExt,
                                   private I8PrefillTierExt {
 public:
   // `gguf` the model's file; `page_tokens` / `max_pages` size the paged
@@ -64,7 +64,8 @@ public:
   }
 
   int context_seq_len(ContextId ctx) const override;
-  bool branch_context(ContextId parent, ContextId child) override;
+  bool branch_contexts(ContextId parent,
+                       std::span<const ContextId> children) override;
   void release_context(ContextId ctx) override;
 
   std::int32_t

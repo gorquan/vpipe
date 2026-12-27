@@ -8,7 +8,7 @@
 // forward, the weights read once for every branch).
 
 #include "generative-models/lfm3/metal-lfm3-model.h"
-#include "generative-models/model-exec.h"
+#include "generative-models/context-branches.h"
 
 #include <cstdint>
 #include <memory>
@@ -22,7 +22,7 @@ namespace vpipe::metal_compute { class MetalCompute; }
 
 namespace vpipe::genai {
 
-class MetalLfm3ModelExec : public ModelExec {
+class MetalLfm3ModelExec : public MappedModelExec {
 public:
   // `page_tokens` / `max_pages` size the paged K/V (LoadSpec).
   MetalLfm3ModelExec(const std::string&           model_dir,
@@ -37,7 +37,8 @@ public:
     return _model != nullptr ? _model->kv_bytes() : 0;
   }
   int context_seq_len(ContextId ctx) const override;
-  bool branch_context(ContextId parent, ContextId child) override;
+  bool branch_contexts(ContextId parent,
+                       std::span<const ContextId> children) override;
   void release_context(ContextId ctx) override;
 
   std::int32_t

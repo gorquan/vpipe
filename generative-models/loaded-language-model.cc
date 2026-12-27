@@ -3,6 +3,7 @@
 #include "generative-models/i8-prefill-tier.h"
 
 #include "generative-models/chat-template.h"
+#include "generative-models/context-branches.h"
 #include "generative-models/context-io.h"
 #include "generative-models/lm-memory-limit.h"
 #include "generative-models/lm-vision-dir.h"
@@ -55,6 +56,7 @@
 #include <cstring>
 #include <filesystem>
 #include <mutex>
+#include <new>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -1503,10 +1505,10 @@ LoadedLanguageModel::make_context()
 {
   Context c;
   if (!valid()) { return c; }
-  c._lm = this;
   c._id = dispatch_(_impl->runtime, [this] {
     return _impl->ctx_mgr->acquire_root();
   });
+  if (c._id.valid()) { c._lm = this; }
   return c;
 }
 
@@ -1692,54 +1694,45 @@ LoadedLanguageModel::load_context(const std::string& path, std::string* meta,
 LoadedLanguageModel::Context
 LoadedLanguageModel::branch(const Context& parent)
 {
-  Context c;
-  if (!valid() || !parent.valid()) { return c; }
-  c._id = dispatch_(_impl->runtime, [this, &parent] {
-    return _impl->ctx_mgr->branch(parent._id);
-  });
-  if (!c._id.valid()) { return c; }
-  if (_impl->metal_backend
-      || (_impl->exec && _impl->exec->owns_kv())) {
-    const bool ok = dispatch_(_impl->runtime, [this, &parent, &c] {
-      return _impl->exec->branch_context(parent._id, c._id);
-    });
-    if (!ok) { return Context{}; }
-  }
-  c._lm = this;
-  c._last_predicted     = parent._last_predicted;
-  c._rope_next_position = parent._rope_next_position;
-  return c;
+  auto children = branch(parent, 1);
+  return children.empty() ? Context{} : std::move(children.front());
 }
 
 vector<LoadedLanguageModel::Context>
 LoadedLanguageModel::branch(const Context& parent, int n_branches)
+try
 {
-  vector<Context> out;
-  if (!valid() || !parent.valid() || n_branches < 1) {
-    return out;
-  }
+  if (!valid() || parent._lm != this || n_branches < 1) { return {}; }
+  vector<Context> out(n_branches);
   auto ids = dispatch_(_impl->runtime, [this, &parent, n_branches] {
     return _impl->ctx_mgr->branch(parent._id, n_branches);
   });
-  out.reserve(ids.size());
-  for (auto id : ids) {
-    Context c;
-    if (!id.valid()) { continue; }
-    if (_impl->metal_backend
-        || (_impl->exec && _impl->exec->owns_kv())) {
-      const bool ok = dispatch_(_impl->runtime, [this, &parent, id] {
-        return _impl->exec->branch_context(parent._id, id);
-      });
-      if (!ok) { continue; }
-    }
+  if (ids.empty()) { return {}; }
+  // Own every bookkeeping id before the first backend call. On failure
+  // the handles release both sides, including any partially built slot.
+  for (size_t i = 0; i < ids.size(); ++i) {
+    auto& c = out[i];
     c._lm                 = this;
-    c._id                 = id;
+    c._id                 = ids[i];
     c._last_predicted     = parent._last_predicted;
     c._rope_next_position = parent._rope_next_position;
-    out.push_back(std::move(c));
+  }
+  if (_impl->metal_backend || (_impl->exec && _impl->exec->owns_kv())) {
+    const bool ok = dispatch_(_impl->runtime, [&] {
+      auto* exec = _impl->exec.get();
+      if (auto* mapped = dynamic_cast<MappedModelExec*>(exec)) {
+        return mapped->branch_contexts(parent._id, ids);
+      }
+      for (auto id : ids) {
+        if (!exec->branch_context(parent._id, id)) { return false; }
+      }
+      return true;
+    });
+    if (!ok) { return {}; }
   }
   return out;
 }
+catch (const std::bad_alloc&) { return {}; }
 
 int32_t
 LoadedLanguageModel::prefill(Context&                       ctx,
@@ -2393,6 +2386,7 @@ LoadedLanguageModel::m_reserve_branches_supported() const
 
 vector<LoadedLanguageModel::Context>
 LoadedLanguageModel::m_reserve_branches(int n, int max_tokens)
+try
 {
   vector<Context> out;
   if (!m_reserve_branches_supported() || n < 1) { return out; }
@@ -2400,29 +2394,23 @@ LoadedLanguageModel::m_reserve_branches(int n, int max_tokens)
   for (int b = 0; b < n; ++b) {
     // A lightweight bookkeeping id (the metal exec owns the real KV); the
     // reserve below allocates the exec-private pooled slot keyed by it.
-    ContextId id = dispatch_(_impl->runtime,
-                             [this] { return _impl->ctx_mgr->acquire_root(); });
-    if (!id.valid()) { break; }
-    const bool ok = dispatch_(_impl->runtime, [this, id, max_tokens] {
-      return _impl->exec->reserve_branch_context(id, max_tokens);
+    Context c = make_context();
+    if (!c.valid()) { break; }
+    const bool ok = dispatch_(_impl->runtime, [this, &c, max_tokens] {
+      return _impl->exec->reserve_branch_context(c._id, max_tokens);
     });
-    if (!ok) {
-      dispatch_(_impl->runtime,
-                [this, id] { _impl->ctx_mgr->release(id); return 0; });
-      break;
-    }
-    Context c;
-    c._lm = this;
-    c._id = id;
+    if (!ok) { break; }
     out.push_back(std::move(c));
   }
   return out;
 }
+catch (const std::bad_alloc&) { return {}; }
 
 bool
 LoadedLanguageModel::m_rebranch(Context& child, const Context& parent)
 {
-  if (!m_reserve_branches_supported() || !child.valid() || !parent.valid()) {
+  if (!m_reserve_branches_supported() || child._lm != this ||
+      parent._lm != this || &child == &parent) {
     return false;
   }
   const bool ok = dispatch_(_impl->runtime, [this, &child, &parent] {
@@ -2437,7 +2425,7 @@ LoadedLanguageModel::m_rebranch(Context& child, const Context& parent)
 bool
 LoadedLanguageModel::m_detach_branch(Context& child)
 {
-  if (!m_reserve_branches_supported() || !child.valid()) { return false; }
+  if (!m_reserve_branches_supported() || child._lm != this) { return false; }
   const bool ok = dispatch_(_impl->runtime, [this, &child] {
     return _impl->exec->detach_branch_context(child._id);
   });

@@ -11,7 +11,7 @@
 #include "generative-models/qwen3/metal-qwen-model.h"
 #include "generative-models/context-io.h"
 #include "generative-models/i8-prefill-tier.h"
-#include "generative-models/model-exec.h"
+#include "generative-models/context-branches.h"
 #include "generative-models/prefill-progress.h"
 #include "generative-models/speculative-decode.h"
 
@@ -29,7 +29,7 @@ namespace vpipe::metal_compute { class MetalCompute; }
 
 namespace vpipe::genai {
 
-class MetalQwenModelExec : public ModelExec, private SpecDecodeExt,
+class MetalQwenModelExec : public MappedModelExec, private SpecDecodeExt,
                            private ContextIoExt,
                            private PrefillProgressExt,
                            private I8PrefillTierExt {
@@ -157,7 +157,8 @@ public:
   metal_compute::SharedBuffer
   embed_text_buf(std::span<const std::int32_t> ids) override;
 
-  bool branch_context(ContextId parent, ContextId child) override;
+  bool branch_contexts(ContextId parent,
+                       std::span<const ContextId> children) override;
   void release_context(ContextId ctx) override;
 
   // Read-only KV length of a context (0 = never touched).

@@ -14,7 +14,7 @@
 // untouched. Single context for v1 (matches MetalLlamaModel).
 
 #include "generative-models/llama3/metal-llama-model.h"
-#include "generative-models/model-exec.h"
+#include "generative-models/context-branches.h"
 
 #include <cstdint>
 #include <memory>
@@ -27,7 +27,7 @@ namespace vpipe::metal_compute { class MetalCompute; }
 
 namespace vpipe::genai {
 
-class MetalLlamaModelExec : public ModelExec {
+class MetalLlamaModelExec : public MappedModelExec {
 public:
   MetalLlamaModelExec(const std::string&             model_dir,
                       metal_compute::MetalCompute*   mc,
@@ -59,7 +59,8 @@ public:
   const std::vector<float>& last_logits_host() const override { return _logits; }
 
   // Fork the metal KV from parent to child (copy-on-branch).
-  bool branch_context(ContextId parent, ContextId child) override;
+  bool branch_contexts(ContextId parent,
+                       std::span<const ContextId> children) override;
   // Return this context's KV pages to the pool (no-op leak otherwise).
   void release_context(ContextId ctx) override;
 

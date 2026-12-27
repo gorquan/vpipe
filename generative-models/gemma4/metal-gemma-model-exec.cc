@@ -120,10 +120,11 @@ MetalGemmaModelExec::pdecode_supports_runahead() const
 }
 
 bool
-MetalGemmaModelExec::branch_context(ContextId parent, ContextId child)
+MetalGemmaModelExec::branch_contexts(ContextId parent,
+                                     std::span<const ContextId> children)
 {
   if (_model == nullptr) { return false; }
-  return _model->branch_kv(parent, child);
+  return _model->branch_kv_batch(parent, children);
 }
 
 void

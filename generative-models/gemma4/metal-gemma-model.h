@@ -288,6 +288,7 @@ public:
 
   // Own-KV lifecycle (the exec calls these on branch / release).
   bool branch_kv(ContextId parent, ContextId child);
+  bool branch_kv_batch(ContextId parent, std::span<const ContextId> children);
   void release_kv(ContextId cid);
 
   const Config& config() const { return _cfg; }

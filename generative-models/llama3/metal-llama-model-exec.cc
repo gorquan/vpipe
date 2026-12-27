@@ -41,13 +41,8 @@ MetalLlamaModelExec::state_for_(ContextId ctx)
   if (it != _ctxmap.end()) {
     return &it->second;
   }
-  ContextId cid = _model->context_manager()->acquire_root();
-  if (!cid.valid()) {
-    return nullptr;
-  }
-  CtxState st;
-  st.metal_cid = cid;
-  return &_ctxmap.emplace(ctx.v, st).first->second;
+  auto& cm = *_model->context_manager();
+  return context_branches::adopt(cm, _ctxmap, ctx, cm.acquire_root());
 }
 
 int
@@ -134,7 +129,8 @@ MetalLlamaModelExec::pdecode_end(ContextId ctx)
 }
 
 bool
-MetalLlamaModelExec::branch_context(ContextId parent, ContextId child)
+MetalLlamaModelExec::branch_contexts(ContextId parent,
+                                     std::span<const ContextId> children)
 {
   if (_model == nullptr) {
     return false;
@@ -143,15 +139,8 @@ MetalLlamaModelExec::branch_context(ContextId parent, ContextId child)
   if (it == _ctxmap.end()) {
     return false;
   }
-  ContextId metal_child =
-      _model->context_manager()->branch(it->second.metal_cid);
-  if (!metal_child.valid()) {
-    return false;
-  }
-  CtxState st;
-  st.metal_cid = metal_child;
-  _ctxmap[child.v] = st;
-  return true;
+  return context_branches::fork(*_model->context_manager(), _ctxmap,
+                                it->second.metal_cid, children);
 }
 
 void

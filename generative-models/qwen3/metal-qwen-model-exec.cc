@@ -110,13 +110,8 @@ MetalQwenModelExec::state_for_(ContextId ctx)
   if (it != _ctxmap.end()) {
     return &it->second;
   }
-  ContextId cid = _model->context_manager()->acquire_root();
-  if (!cid.valid()) {
-    return nullptr;
-  }
-  CtxState st;
-  st.metal_cid = cid;
-  return &_ctxmap.emplace(ctx.v, st).first->second;
+  auto& cm = *_model->context_manager();
+  return context_branches::adopt(cm, _ctxmap, ctx, cm.acquire_root());
 }
 
 int
@@ -450,24 +445,15 @@ MetalQwenModelExec::embed_text_buf(std::span<const std::int32_t> ids)
 }
 
 bool
-MetalQwenModelExec::branch_context(ContextId parent, ContextId child)
+MetalQwenModelExec::branch_contexts(ContextId parent,
+                                    std::span<const ContextId> children)
 {
-  if (_model == nullptr) {
-    return false;
-  }
-  const ContextId metal_parent = metal_cid_(parent);
-  if (!metal_parent.valid()) {
-    return false;
-  }
-  ContextId metal_child = _model->context_manager()->branch(metal_parent);
-  if (!metal_child.valid()) {
-    return false;
-  }
-  CtxState st;
-  st.metal_cid = metal_child;
+  if (!_model) { return false; }
   std::lock_guard<std::mutex> lk(_ctx_mu);
-  _ctxmap[child.v] = st;
-  return true;
+  auto it = _ctxmap.find(parent.v);
+  if (it == _ctxmap.end()) { return false; }
+  return context_branches::fork(*_model->context_manager(), _ctxmap,
+                                it->second.metal_cid, children);
 }
 
 void
@@ -504,13 +490,8 @@ MetalQwenModelExec::reserve_branch_context(ContextId child, int max_tokens)
   // question/answer pages lazily from the pool and release them each
   // scene (detach_branch / rebranch), so the full pool is available to
   // the base prefill.
-  auto ids = cm->reserve_branches(1, /*pages_each=*/0);
-  if (ids.empty() || !ids[0].valid()) { return false; }
-  CtxState st;
-  st.metal_cid = ids[0];
   std::lock_guard<std::mutex> lk(_ctx_mu);
-  _ctxmap[child.v] = st;
-  return true;
+  return context_branches::reserve(*cm, _ctxmap, child);
 }
 
 bool
@@ -576,8 +557,8 @@ MetalQwenModelExec::import_context(ContextId ctx,
   const ContextId cid = _model->context_manager()->import_context(in);
   if (!cid.valid()) { return false; }
   std::lock_guard<std::mutex> lk(_ctx_mu);
-  _ctxmap[ctx.v] = CtxState{cid};
-  return true;
+  return context_branches::adopt(*_model->context_manager(), _ctxmap,
+                                 ctx, cid) != nullptr;
 }
 
 std::string_view

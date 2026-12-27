@@ -282,6 +282,7 @@ set(LOCAL_SOURCES
 set(LOCAL_HEADERS
   chat-template.h
   context-manager.h
+  context-branches.h
   generative-model-manager.h
   weight-registry.h
   weight-set.h

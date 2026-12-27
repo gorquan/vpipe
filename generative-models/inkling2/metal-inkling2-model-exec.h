@@ -11,7 +11,7 @@
 // sampler a draw a kept token -- so the output is the plain decode's).
 
 #include "generative-models/inkling2/metal-inkling2-model.h"
-#include "generative-models/model-exec.h"
+#include "generative-models/context-branches.h"
 #include "generative-models/speculative-decode.h"
 
 #include <cstdint>
@@ -26,7 +26,7 @@ namespace vpipe::metal_compute { class MetalCompute; }
 
 namespace vpipe::genai {
 
-class MetalInkling2ModelExec : public ModelExec, public SpecDecodeExt {
+class MetalInkling2ModelExec : public MappedModelExec, public SpecDecodeExt {
 public:
   // `gguf` the model's file; `page_tokens` / `max_pages` size the paged
   // K/V (LoadSpec). `dspark` a drafter to attach (its file or a
@@ -54,7 +54,8 @@ public:
   }
 
   int context_seq_len(ContextId ctx) const override;
-  bool branch_context(ContextId parent, ContextId child) override;
+  bool branch_contexts(ContextId parent,
+                       std::span<const ContextId> children) override;
   void release_context(ContextId ctx) override;
 
   std::int32_t

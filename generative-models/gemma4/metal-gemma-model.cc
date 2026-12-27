@@ -1,5 +1,6 @@
 #include "generative-models/gemma4/metal-gemma-model.h"
 
+#include "generative-models/context-branches.h"
 #include "generative-models/shared/stream-sizing.h"
 
 #include "generative-models/llama3/metal-llama-weights.h"
@@ -2123,10 +2124,9 @@ MetalGemmaModel::cm_for_(ContextId lm_cid)
 {
   auto it = _ctxmap.find(lm_cid.v);
   if (it != _ctxmap.end()) { return it->second; }
-  ContextId cm = _ctx->acquire_root();
-  if (!cm.valid()) { return ContextId{}; }
-  _ctxmap.emplace(lm_cid.v, cm);
-  return cm;
+  auto* id = context_branches::adopt(*_ctx, _ctxmap, lm_cid,
+                                     _ctx->acquire_root());
+  return id ? *id : ContextId{};
 }
 
 int
@@ -6316,18 +6316,21 @@ MetalGemmaModel::prefill_mm(ContextId cid,
 bool
 MetalGemmaModel::branch_kv(ContextId parent, ContextId child)
 {
+  return branch_kv_batch(parent, {&child, 1});
+}
+
+bool
+MetalGemmaModel::branch_kv_batch(ContextId parent,
+                                 std::span<const ContextId> children)
+{
   auto it = _ctxmap.find(parent.v);
   if (it == _ctxmap.end()) {
     // Parent never used a context yet -> the child simply starts fresh
     // (cm_for_ acquires a root on its first use). Nothing to copy.
     return true;
   }
-  // ContextManager deep-copies the parent's contiguous KV prefix into the
-  // child so the two diverge independently (it owns the buffers now).
-  ContextId cm_child = _ctx->branch(it->second);
-  if (!cm_child.valid()) { return false; }
-  _ctxmap[child.v] = cm_child;
-  return true;
+  // Each child gets its own contiguous KV and shares any frozen pages.
+  return context_branches::fork(*_ctx, _ctxmap, it->second, children);
 }
 
 void
