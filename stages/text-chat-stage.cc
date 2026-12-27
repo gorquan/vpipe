@@ -1485,9 +1485,9 @@ TextChatStage::process(RuntimeContext& ctx)
   // Every input beat must produce exactly one output beat, otherwise
   // a feedback-driven trigger downstream (feedback-rx + feedback-tx)
   // never sees a new beat and the loop deadlocks. All early-exit
-  // paths below (no model, wrong payload type, empty text, /clear,
-  // prefill failure) emit a minimal FlexData beat carrying the
-  // current context position and an empty `text` field.
+  // paths below (no model, wrong payload type, empty text, /clear)
+  // emit a minimal FlexData beat carrying the current context position
+  // and an empty `text` field.
   auto build_turn_payload =
       [](const std::string& text,
          int64_t prefill_ms,
@@ -1947,7 +1947,7 @@ TextChatStage::process(RuntimeContext& ctx)
   enum class StopReason {
     StopToken,        // model emitted EOS/EOT -- the normal path
     MaxNewTokens,     // hit the per-turn token budget
-    DecodeError,      // step_pipelined / materialize_lazy returned -1
+    DecodeError,      // prefill, decode or turn close failed
     PipelineStopped,  // ctx.stop_requested() while decoding
     UserInterrupted,  // the user asked to interrupt (Ctrl-C / button)
   };
@@ -1969,6 +1969,15 @@ TextChatStage::process(RuntimeContext& ctx)
   long       spec_drafted_total  = 0;
   long       spec_accepted_total = 0;
   StopReason reason             = StopReason::StopToken;
+  const char* failure = "";
+  auto fail_turn = [&](const char* where) {
+    failure = where;
+    reason = StopReason::DecodeError;
+  };
+  auto can_keep = [&]() {
+    return reason != StopReason::DecodeError &&
+           reason != StopReason::PipelineStopped;
+  };
 
   // Stop check + assistant-turn close token come from the same
   // ChatTemplate. The template encapsulates the family-specific
@@ -1979,6 +1988,11 @@ TextChatStage::process(RuntimeContext& ctx)
         return tpl->is_stop_token(id);
       };
   const int32_t assistant_close = tpl->assistant_close_token_id();
+  auto close_assistant = [&]() {
+    if (assistant_close >= 0 && _lm->next_token(_chat_ctx, assistant_close) < 0) {
+      fail_turn("assistant close");
+    }
+  };
 
   // The token the last decode round stopped on (or the last emitted
   // token on a budget cutoff). Lets the tool loop tell a turn-CLOSING
@@ -2031,6 +2045,9 @@ TextChatStage::process(RuntimeContext& ctx)
   auto stream_emit =
       [&](std::string text, bool end_of_response) {
         if (!stream_alive) { return; }
+        // Speed-only progress also opens the stream, even when prefill
+        // fails before the first word.
+        streamed_any = true;
         live.last_beat = clock::now();
         FlexData fd = FlexData::make_object();
         {
@@ -2067,12 +2084,10 @@ TextChatStage::process(RuntimeContext& ctx)
       [&](const std::string& chunk) {
         if (chunk.empty() || !stream_alive) { return; }
         if (stream_word_target == 0) {
-          streamed_any = true;
           stream_emit(chunk, /*end_of_response=*/false);
           return;
         }
         if (stream_chunker.push(chunk)) {
-          streamed_any = true;
           stream_emit(stream_chunker.take(), /*end_of_response=*/false);
         }
       };
@@ -2102,6 +2117,7 @@ TextChatStage::process(RuntimeContext& ctx)
         }
       };
 
+  bool pipeline_open = false;
   // Decode one assistant turn. `next` is the token prefill predicted for
   // this round (its logits are still in last_logits_host() when a
   // sampled path re-samples below); `prompt_ids` are the round's full
@@ -2198,14 +2214,12 @@ TextChatStage::process(RuntimeContext& ctx)
             std::span<const float>(pre.data(), pre.size()));
       }
     }
-    if (next >= 0 && !is_stop(next)) {
+    reason = StopReason::StopToken;
+    if (next < 0) {
+      fail_turn("sampling");
+    } else if (!is_stop(next)) {
       emit_chunk(genai::step(tok, sd, next), /*decoded=*/false);
       sampler.prime(std::span<const int32_t>(&next, 1));
-    }
-    reason = StopReason::StopToken;
-    if (_max_new_tokens <= 1 && !is_stop(next)) {
-      // Degenerate budget: prefill produced one token and we're done.
-      reason = StopReason::MaxNewTokens;
     }
     int decode_calls = 0;
     // Metal/no-MLX MTP fast path: the bundled MTP speculative head
@@ -2229,16 +2243,20 @@ TextChatStage::process(RuntimeContext& ctx)
       auto on_toks =
           [&](std::span<const int32_t> toks) -> bool {
             for (int32_t id : toks) {
-              if (first_echo) { first_echo = false; continue; }
+              if (first_echo) {
+                if (id != next) { return false; }
+                first_echo = false;
+                continue;
+              }
               emit_chunk(genai::step(tok, sd, id));
               ++decode_calls;
             }
             return !ctx.stop_requested() && !interrupted();
           };
       genai::SpecDecodeResult sres;
-      _lm->spec_generate(_chat_ctx, next, _max_new_tokens, _sampler_params,
-                         is_stop, on_toks, &produced, &stopped, prompt_ids,
-                         _draft_block, &sres);
+      const bool ok = _lm->spec_generate(
+          _chat_ctx, next, _max_new_tokens, _sampler_params, is_stop,
+          on_toks, &produced, &stopped, prompt_ids, _draft_block, &sres);
       if (sres.rounds > 0) {
         spec_drafter = drafter;
         spec_rounds_total += sres.rounds;
@@ -2250,116 +2268,83 @@ TextChatStage::process(RuntimeContext& ctx)
             produced, sres.rounds, (double)produced / (double)sres.rounds,
             sres.accepted, sres.drafted));
       }
-      if (stopped) {
+      // A failed verify may already have streamed a prefix. A successful
+      // short decode (e.g. the next block did not fit) is not a budget hit.
+      if (!ok || first_echo || produced != 1 + decode_calls ||
+          produced > _max_new_tokens) {
+        fail_turn("speculative decode");
+      } else if (ctx.stop_requested()) {
+        reason = StopReason::PipelineStopped;
+      } else if (stopped) {
         reason = StopReason::StopToken;
       } else if (interrupted()) {
         reason = StopReason::UserInterrupted;
-      } else if (ctx.stop_requested()) {
-        reason = StopReason::PipelineStopped;
-      } else {
+      } else if (produced == _max_new_tokens) {
         reason = StopReason::MaxNewTokens;
+      } else {
+        fail_turn("short speculative decode");
       }
-    } else {
-    // Metal/no-MLX: GPU-resident pipelined decode -- the token chain stays
-    // on the GPU (in-stream embed + on-device argmax/sampling, no host logit
-    // pull), and committing the NEXT token's forward BEFORE detokenize+emit
-    // overlaps the GPU with the host's per-token work. Stop-token / abort /
-    // budget semantics are preserved: a step (which appends its input
-    // token's KV) is committed only after that token is confirmed not-stop.
-    // Falls back to the synchronous next_token loop if the backend can't
-    // pipeline (e.g. a Llama metal model without the primitive).
-    const bool pipelined = _lm->pdecode_begin(
-        _chat_ctx, next, prompt_ids,
-        _sampler_params, _max_new_tokens);
-    // Run-ahead: when the backend rolls back speculative KV (pdecode_end), keep
-    // a SECOND forward in flight so the GPU never idles on the CPU command-
-    // buffer encode (it runs the next forward while the host detokenizes AND
-    // while the CPU encodes the one after). A stop token's speculative forward
-    // is rolled back by pdecode_end. Paged backends without rollback stay
-    // strictly one-in-flight (commit only after not-stop).
-    const bool runahead = pipelined && _lm->pdecode_supports_runahead();
-    if (pipelined) {
-      // Kick off the forward for token 1 (input = the first token `next`,
-      // already confirmed not-stop above) so the GPU is busy immediately.
-      bool committed = (next >= 0 && !is_stop(next) && !ctx.stop_requested())
-          ? _lm->pdecode_commit(_chat_ctx) : false;
-      // Speculative second forward (input = token 1, not yet read) -> two in
-      // flight. Discarded by pdecode_end's rollback if token 1 is a stop.
-      if (runahead && committed && _max_new_tokens > 1
-          && !ctx.stop_requested()) {
-        _lm->pdecode_commit(_chat_ctx);
+    } else if (next >= 0 && !is_stop(next)) {
+      // A completed forward commits its INPUT to KV. Drain one for
+      // every token delivered, including the last on a cutoff. Leave
+      // only unseen inputs for pdecode_end to roll back. The synchronous
+      // fallback has the same one-token lag.
+      pipeline_open = _lm->pdecode_begin(
+          _chat_ctx, next, prompt_ids, _sampler_params, _max_new_tokens);
+      int pending = 0;
+      if (pipeline_open && !ctx.stop_requested() &&
+          _lm->pdecode_commit(_chat_ctx)) {
+        ++pending;
+        // A rollback-capable backend can still have a depth-one queue
+        // and decline this optional second forward.
+        if (_max_new_tokens > 1 && _lm->pdecode_supports_runahead() &&
+            !interrupted() && !ctx.stop_requested() &&
+            _lm->pdecode_commit(_chat_ctx)) {
+          ++pending;
+        }
       }
-      for (int i = 1; i < _max_new_tokens; ++i) {
+      for (int emitted = 1; ; ++emitted) {
         if (ctx.stop_requested()) { reason = StopReason::PipelineStopped; break; }
-        // A user interrupt ends the turn here, exactly where a stop
-        // token would: everything decoded so far stays in the K/V
-        // cache and the partial reply is emitted normally.
-        if (interrupted()) { reason = StopReason::UserInterrupted; break; }
-        if (is_stop(next)) { reason = StopReason::StopToken; break; }
-        if (!committed) { reason = StopReason::DecodeError; break; }
-        next = _lm->pdecode_next(_chat_ctx);
-        if (next < 0) { reason = StopReason::DecodeError; break; }
-        ++decode_calls;
-        // Commit token i+1's forward (input = `next`) BEFORE emit so it runs
-        // on the GPU while the host detokenizes + streams token i. Only when
-        // `next` is not a stop token (else its KV must not be appended).
-        const bool cont = (i + 1 < _max_new_tokens) && !is_stop(next)
-            && !ctx.stop_requested() && !interrupted();
-        committed = cont ? _lm->pdecode_commit(_chat_ctx) : false;
-        if (!is_stop(next)) {
-          emit_chunk(genai::step(tok, sd, next));
+        int32_t predicted;
+        if (pipeline_open) {
+          if (!pending) { fail_turn("decode submission"); break; }
+          predicted = _lm->pdecode_next(_chat_ctx);
+          --pending;
         } else {
-          reason = StopReason::StopToken;
+          predicted = _lm->next_token(_chat_ctx, next);
         }
-        if (i + 1 == _max_new_tokens && !is_stop(next)) {
+        if (predicted < 0) { fail_turn("decode"); break; }
+        // Discard the extra prediction on cutoff. It is neither a token
+        // to stream nor a stop token to feed to the template.
+        if (ctx.stop_requested()) { reason = StopReason::PipelineStopped; break; }
+        if (interrupted()) { reason = StopReason::UserInterrupted; break; }
+        if (emitted == _max_new_tokens) {
           reason = StopReason::MaxNewTokens;
+          break;
         }
-      }
-      _lm->pdecode_end(_chat_ctx);
-    } else
-    // Fallback: synchronous next_token(forced) advances the K/V and returns
-    // the position's argmax; sampled decode draws from the host logits.
-    for (int i = 1; i < _max_new_tokens; ++i) {
-      if (ctx.stop_requested()) {
-        reason = StopReason::PipelineStopped;
-        break;
-      }
-      if (interrupted()) {
-        reason = StopReason::UserInterrupted;
-        break;
-      }
-      if (is_stop(next)) {
-        reason = StopReason::StopToken;
-        break;
-      }
-      const int32_t am = _lm->next_token(_chat_ctx, next);
-      if (am < 0) {
-        reason = StopReason::DecodeError;
-        break;
-      }
-      ++decode_calls;
-      if (sampled_path) {
-        const auto& lh = _lm->last_logits_host();
-        next = lh.empty()
-            ? am
-            : sampler.sample(
-                  std::span<const float>(lh.data(), lh.size()));
-      } else {
-        next = am;
-      }
-      if (next < 0) {
-        reason = StopReason::DecodeError;
-        break;
-      }
-      if (!is_stop(next)) {
+        if (!pipeline_open && sampled_path) {
+          const auto& lh = _lm->last_logits_host();
+          if (!lh.empty()) {
+            predicted = sampler.sample(
+                std::span<const float>(lh.data(), lh.size()));
+            if (predicted < 0) { fail_turn("sampling"); break; }
+          }
+        }
+        next = predicted;
+        ++decode_calls;
+        if (is_stop(next)) { break; }
+        // Overlap the forward with detokenization. If run-ahead already
+        // covers this input, only refill when another token could fit.
+        if (pipeline_open && (!pending || emitted + 1 < _max_new_tokens) &&
+            _lm->pdecode_commit(_chat_ctx)) {
+          ++pending;
+        }
         emit_chunk(genai::step(tok, sd, next));
-      } else {
-        reason = StopReason::StopToken;
       }
-      if (i + 1 == _max_new_tokens && !is_stop(next)) {
-        reason = StopReason::MaxNewTokens;
+      if (pipeline_open) {
+        _lm->pdecode_end(_chat_ctx);
+        pipeline_open = false;
       }
-    }
     }
     const auto t_decode_end = clock::now();
     // Finalize the streamed reply (terminates the line on stdio / closes
@@ -2376,8 +2361,8 @@ TextChatStage::process(RuntimeContext& ctx)
     // tool-results turn resumes it in place; committing <end_of_turn>
     // here would break the single-turn tool exchange.
     last_stop_token = next;
-    if (assistant_close >= 0 && !tpl->stop_token_continues_turn(next)) {
-      (void)_lm->next_token(_chat_ctx, assistant_close);
+    if (can_keep() && !tpl->stop_token_continues_turn(next)) {
+      close_assistant();
     }
     decode_calls_total += decode_calls;
     decode_s_total += std::chrono::duration<double>(
@@ -2450,25 +2435,48 @@ TextChatStage::process(RuntimeContext& ctx)
     });
     const auto t1 = clock::now();
     prefill_s_total += std::chrono::duration<double>(t1 - t0).count();
-    prefill_n_total += static_cast<int>(pids.size());
+    if (n >= 0) { prefill_n_total += static_cast<int>(pids.size()); }
     return n;
   };
 
   // ---- round 1: prefill (media or plain) + decode ------------------
   // Arm the interrupt handler for this turn. Clearing the flag here
   // (rather than after a turn) means an interrupt that lands between
-  // turns is dropped instead of killing the next one. Prefill itself
-  // is a single un-splittable call, so an interrupt during it is
-  // honoured by the decode loop the moment prefill returns -- which is
-  // still the right answer for the user, and lets the handler report
-  // the interrupt as consumed rather than falling through to "quit".
+  // turns is dropped instead of killing the next one. The decode loop
+  // honours an interrupt during prefill once prefill returns.
   struct TurnGuard {
-    std::atomic<bool>* gen;
-    ~TurnGuard() { gen->store(false, std::memory_order_release); }
+    TextChatStage* stage;
+    bool& pipeline_open;
+    bool finished = false;
+
+    // In-place prefill and decode can advance KV before reporting a
+    // failure. A plain line must start fresh; a conversation can rebuild
+    // from its messages.
+    void finish(bool keep)
+    {
+      if (!keep) {
+        stage->_chat_ctx = genai::LoadedLanguageModel::Context{};
+        stage->_seeded = false;
+        stage->_conv_valid = false;
+        stage->_conv_digests.clear();
+      }
+      finished = true;
+    }
+
+    ~TurnGuard()
+    {
+      // If a forward or a stream callback threw, drain before releasing
+      // its context. Let the original exception reach the runtime.
+      if (pipeline_open) {
+        try { stage->_lm->pdecode_end(stage->_chat_ctx); } catch (...) {}
+      }
+      if (!finished) { finish(false); }
+      stage->_generating.store(false, std::memory_order_release);
+    }
   };
   _interrupt.store(false, std::memory_order_release);
   _generating.store(true, std::memory_order_release);
-  TurnGuard turn_guard{&_generating};
+  TurnGuard turn_guard{this, pipeline_open};
 
   int32_t next;
   if (have_media) {
@@ -2526,28 +2534,17 @@ TextChatStage::process(RuntimeContext& ctx)
     const auto t_prefill_end = clock::now();
     prefill_s_total += std::chrono::duration<double>(
         t_prefill_end - t_prefill_start).count();
-    prefill_n_total += static_cast<int>(ids.size());
+    if (next >= 0) { prefill_n_total += static_cast<int>(ids.size()); }
   } else {
     next = prefill_plain(ids);
   }
+  std::string assistant_text;
   if (next < 0) {
-    session()->warn(fmt(
-        "TextChatStage('{}'): prefill failed (returned -1) after "
-        "{} input tokens at ctx_pos={}. Most likely the K/V page "
-        "pool (max_pages={}, page_tokens={}) is full -- the running "
-        "conversation has outgrown the configured budget. Use "
-        "`/clear` to reset the context or relaunch the pipeline "
-        "with a larger max_pages. Emitting empty turn beat.",
-        this->id(),
-        static_cast<int>(ids.size()),
-        _chat_ctx.seq_len(),
-        _max_pages, _page_tokens));
-    co_await ctx.write(0,
-        build_turn_payload("", 0, 0, current_ctx_pos()));
-    co_return;
+    fail_turn("prefill");
+  } else {
+    _seeded = true;
+    assistant_text = decode_turn(next, ids);
   }
-  _seeded = true;
-  std::string assistant_text = decode_turn(next, ids);
 
   // ---- tool-call rounds (MCP) --------------------------------------
   // Scan the reply for <tool_call> blocks; run each tool locally, feed
@@ -2579,11 +2576,11 @@ TextChatStage::process(RuntimeContext& ctx)
     // typed by.
     const string tools_json = _tools.tools_json();
     int tool_round = 0;
-    while (true) {
+    while (can_keep()) {
       // An interrupted turn stops here too: running the tools the
       // model asked for -- and decoding another round on top -- is
       // exactly the work the user just asked us to abandon.
-      if (interrupted()) { break; }
+      if (interrupted() || ctx.stop_requested()) { break; }
       // The calls are the ANSWER's: one the model drafted, or only
       // mentioned, while it reasoned is not a call it made.
       const string answer = media_line::reply_without_thinking(assistant_text);
@@ -2657,11 +2654,7 @@ TextChatStage::process(RuntimeContext& ctx)
       }
       const int32_t tn = prefill_plain(tr_ids);
       if (tn < 0) {
-        session()->warn(fmt(
-            "TextChatStage('{}'): prefill of the tool-response turn "
-            "failed (returned -1) at ctx_pos={}; assistant turn "
-            "truncated.", this->id(), _chat_ctx.seq_len()));
-        reason = StopReason::DecodeError;
+        fail_turn("tool-response prefill");
         break;
       }
       session()->log_debug(fmt(
@@ -2676,14 +2669,32 @@ TextChatStage::process(RuntimeContext& ctx)
   // If the tool loop exited with the assistant turn still OPEN in the
   // K/V cache -- the last decode stopped on a turn-continuing token
   // (Gemma's <|tool_response>) but we stopped feeding tools (no
-  // parseable call, the round cap, or a prefill error) -- close it now
-  // so the next user turn starts on a clean boundary. A no-op for
+  // parseable call or the round cap) -- close it now so the next
+  // user turn starts on a clean boundary. A no-op for
   // families whose stop tokens all close the turn, and for turns that
   // ended on a genuine stop (assistant_close already committed).
-  if (assistant_close >= 0
-      && tpl->stop_token_continues_turn(last_stop_token)) {
-    (void)_lm->next_token(_chat_ctx, assistant_close);
+  if (can_keep() && tpl->stop_token_continues_turn(last_stop_token)) {
+    close_assistant();
   }
+  // Finish the template (ChatML's newline) before deciding whether the
+  // turn succeeded or handing any tool calls back to the host.
+  if (conv.on && can_keep()) {
+    vector<int32_t> sep;
+    tpl->render_turn_separator(&sep);
+    for (int32_t id : sep) {
+      if (_lm->next_token(_chat_ctx, id) < 0) {
+        fail_turn("turn separator");
+        break;
+      }
+    }
+  }
+  // Shutdown can also arrive during a tool round or the final writes.
+  if (can_keep() && ctx.stop_requested()) {
+    reason = StopReason::PipelineStopped;
+  }
+  const int64_t end_pos = current_ctx_pos();
+  turn_guard.finish(can_keep());
+  const int64_t conv_ctx_pos = current_ctx_pos();
 
   const double prefill_s    = prefill_s_total;
   const double decode_s     = decode_s_total;
@@ -2702,7 +2713,7 @@ TextChatStage::process(RuntimeContext& ctx)
       this->id(),
       prefill_n, prefill_s, prefill_tps,
       decode_calls, decode_s, decode_tps,
-      static_cast<std::int64_t>(_chat_ctx.seq_len())));
+      conv_ctx_pos));
 
   // Tell the user *why* the turn ended when it wasn't a natural
   // model-emitted stop token. Silent on the happy path so well-
@@ -2720,15 +2731,9 @@ TextChatStage::process(RuntimeContext& ctx)
     break;
   case StopReason::DecodeError:
     session()->warn(fmt(
-        "TextChatStage('{}'): decode failed mid-generation at "
-        "ctx_pos={} after {} of up to {} new tokens. Most likely the "
-        "K/V page pool (max_pages={}, page_tokens={}) ran out -- the "
-        "conversation has outgrown the configured budget. Use "
-        "`/clear` to reset the context or relaunch the pipeline "
-        "with a larger max_pages / page_tokens. Assistant turn "
-        "truncated.",
-        this->id(), _chat_ctx.seq_len(), decode_calls,
-        _max_new_tokens, _max_pages, _page_tokens));
+        "TextChatStage('{}'): {} failed at ctx_pos={} "
+        "(max_pages={}, page_tokens={}); discarding the incomplete context.",
+        this->id(), failure, end_pos, _max_pages, _page_tokens));
     break;
   case StopReason::PipelineStopped:
     session()->warn(fmt(
@@ -2757,16 +2762,10 @@ TextChatStage::process(RuntimeContext& ctx)
   // beat's tool messages.
   FlexData conv_calls = FlexData::make_array();
   string   conv_finish;
-  int64_t  conv_ctx_pos = current_ctx_pos();
   if (conv.on) {
-    if (reason != StopReason::DecodeError && _chat_ctx.valid()) {
-      vector<int32_t> sep;
-      tpl->render_turn_separator(&sep);
-      for (int32_t id : sep) { (void)_lm->next_token(_chat_ctx, id); }
-    }
-    conv_ctx_pos = current_ctx_pos();
     vector<McpToolCall> calls;
-    if (!conv.tools_json.empty()) {
+    if (!conv.tools_json.empty() && _chat_ctx.valid() &&
+        reason != StopReason::UserInterrupted) {
       // The answer's calls, not the reasoning's (as in the tool rounds).
       calls = tpl->parse_tool_calls(
           media_line::reply_without_thinking(assistant_text),
@@ -2795,12 +2794,7 @@ TextChatStage::process(RuntimeContext& ctx)
     vector<uint64_t> held = conv_digests;
     held.push_back(message_digest(ConvMessage{"assistant", assistant_text,
                                               string()}));
-    if (reason == StopReason::DecodeError || !_chat_ctx.valid()) {
-      // A context a decode broke off in is not kept: the next beat
-      // starts again from its messages.
-      _chat_ctx = _lm->make_context();
-      _seeded = false;
-    } else if (!conv.key.empty()) {
+    if (_chat_ctx.valid() && !conv.key.empty()) {
       string spill;
       if (!conv.dir.empty()) {
         std::error_code ec;
@@ -2817,7 +2811,7 @@ TextChatStage::process(RuntimeContext& ctx)
       }
       _chat_ctx = genai::LoadedLanguageModel::Context{};
       _seeded = false;
-    } else {
+    } else if (_chat_ctx.valid()) {
       _conv_digests = std::move(held);
       _conv_valid = true;
     }
